@@ -400,7 +400,13 @@ static QueueHandle_t battery_temperature_queue = NULL;
 static QueueHandle_t battery_soc_queue = NULL;
 static QueueHandle_t car_model_queue = NULL;
 static QueueHandle_t precondition_state_queue = NULL;
+// Activation requests from other tasks (the web UI's start button, the ELM327/BLE
+// ATXPC command). 1-deep and overwritten, holds a precon_remote_action_t.
 static QueueHandle_t precondition_toggle_queue = NULL;
+
+// Public status snapshot for ATXPC, republished every tick. 1-deep and
+// overwritten: a reader wants the current state, never a backlog.
+static QueueHandle_t status_queue = NULL;
 
 // Current reasons that a start attempt cannot proceed.
 static precondition_blockers_t precon_blockers = PRECONDITION_BLOCK_NONE;
@@ -1320,8 +1326,117 @@ static const sm_state_t S_WAIT_STOPPED = {
 
 static void push_precondition_state(void);
 
+// Apply the activation request queued by another task (web UI button or ATXPC).
+// Runs here, inside a real dispatch, for the same reason the long-press trigger
+// below does: sm_send_event may transition, and the engine defers a transition
+// raised from a hook until the dispatch it interrupts has finished.
+//
+// START and STOP are edge-guarded rather than passed straight through, because
+// EV_TOGGLE means "the other way" to every state that handles it -- an
+// unguarded second START would stop a session that was already starting.
+static void apply_remote_requests(sm_t *sm) {
+    if (precondition_toggle_queue == NULL) {
+        return;
+    }
+    uint8_t action;
+    while (xQueueReceive(precondition_toggle_queue, &action, 0) == pdTRUE) {
+        bool start_in_flight = sm_in(sm, &S_REQUESTED);
+        bool stop_in_flight = sm_in(sm, &S_STOPPING);
+        bool wanted;
+        switch (action) {
+            case PRECON_REMOTE_START:
+                wanted = !start_in_flight && !stop_in_flight;
+                break;
+            case PRECON_REMOTE_STOP:
+                wanted = start_in_flight;
+                break;
+            default:  // PRECON_REMOTE_TOGGLE: whatever the button would have done
+                wanted = true;
+                break;
+        }
+        ESP_LOGI(TAG, "remote request %u: %s", (unsigned)action, wanted ? "applied" : "ignored");
+        if (wanted) {
+            sm_send_event(sm, EV_TOGGLE);
+        }
+    }
+}
+
+// Snapshot the machine for remote status queries, so a reader on another task
+// never touches these globals directly.
+static void publish_status(sm_t *sm) {
+    if (status_queue == NULL) {
+        return;
+    }
+
+    precondition_status_t status = {
+        .state = PRECON_STATE_IDLE,
+        .car_status = PRECON_CAR_UNKNOWN,
+        .seconds_remaining = 0U,
+        .batt_min_c = 0,
+        .batt_max_c = 0,
+        .flags = 0U,
+    };
+
+    switch (platform.precon_status) {
+        case PRECON_STATUS_IDLE:
+            status.car_status = PRECON_CAR_IDLE;
+            break;
+        case PRECON_STATUS_STARTING:
+            status.car_status = PRECON_CAR_STARTING;
+            break;
+        case PRECON_STATUS_STARTED:
+            status.car_status = PRECON_CAR_STARTED;
+            break;
+        default:
+            break;
+    }
+
+    // The leaf carries the distinction a caller cares about; sm_in would only
+    // say "somewhere under REQUESTED", which spans both a live start burst and
+    // a session the BMU already owns.
+    const sm_state_t *leaf = sm->current;
+    if (leaf == &S_START_BURST || leaf == &S_WAIT_STARTING || leaf == &S_WAIT_STARTED) {
+        status.state = PRECON_STATE_STARTING;
+        status.seconds_remaining = (uint16_t)SECONDS_UNTIL_START(
+            ts_elapsed(sm_now(sm), requested.last_attempt_ts), started_timeout_us());
+    } else if (leaf == &S_STOP_BURST || leaf == &S_WAIT_STOPPED) {
+        status.state = PRECON_STATE_STOPPING;
+        status.seconds_remaining = (uint16_t)SECONDS_UNTIL_STOP_RETRY(
+            ts_elapsed(sm_now(sm), stopping.last_attempt_ts));
+    } else if (leaf == &S_ACTIVE) {
+        status.state = PRECON_STATE_ACTIVE;
+    } else if (leaf == &S_MANAGED) {
+        status.state = PRECON_STATE_MANAGED;
+    } else if (leaf == &S_CAR_START_DELAY) {
+        status.state = PRECON_STATE_REQUESTED;
+    }
+
+    if (car_in_ready()) {
+        status.flags |= PRECON_FLAG_CAR_READY;
+    }
+    if (precon_status_available()) {
+        status.flags |= PRECON_FLAG_STATUS_FRAME;
+    }
+    if (button.pressed) {
+        status.flags |= PRECON_FLAG_BUTTON_HELD;
+    }
+
+    precondition_temperature_t temperature;
+    if (precondition_get_battery_temperature(&temperature)) {
+        status.batt_min_c = temperature.min_c;
+        status.batt_max_c = temperature.max_c;
+        status.flags |= PRECON_FLAG_TEMP_VALID;
+    }
+
+    xQueueOverwrite(status_queue, &status);
+}
+
 static void precondition_global_tick(sm_t *sm) {
     track_popup_tick();
+
+    // web UI and ATXPC requests are handled here, on the precondition task, so
+    // the precondition state machine stays single-writer
+    apply_remote_requests(sm);
 
     // long press mode: trigger once when the hold crosses the threshold, without
     // waiting for the release frame. state only becomes pressed via the rx hook,
@@ -1332,14 +1447,6 @@ static void precondition_global_tick(sm_t *sm) {
         button.long_press_fired = true;
         sm_send_event(sm, EV_TOGGLE);
     }
-    // web UI toggle requests are handled here, on the precondition task, so
-    // the precondition state machine stays single-writer
-    uint8_t toggle_cmd = 0;
-    if (precondition_toggle_queue != NULL
-            && xQueueReceive(precondition_toggle_queue, &toggle_cmd, 0) == pdTRUE) {
-        sm_send_event(&precon_sm, EV_TOGGLE);
-    }
-
     push_precondition_state();
 }
 
@@ -1542,7 +1649,7 @@ void precondition_toggle_request(void) {
     if (precondition_toggle_queue == NULL) {
         return;
     }
-    uint8_t cmd = 1;
+    uint8_t cmd = (uint8_t)PRECON_REMOTE_TOGGLE;
     xQueueOverwrite(precondition_toggle_queue, &cmd);
 }
 
@@ -1569,6 +1676,8 @@ void precondition_init(void) {
     configASSERT(precondition_state_queue != NULL);
     precondition_toggle_queue = xQueueCreate(1, sizeof(uint8_t));
     configASSERT(precondition_toggle_queue != NULL);
+    status_queue = xQueueCreate(1, sizeof(precondition_status_t));
+    configASSERT(status_queue != NULL);
     track_popup_init();
     sm_init(&precon_sm, "precondition", &S_IDLE, &precondition_global_hooks);
     push_precondition_state();
@@ -1577,6 +1686,27 @@ void precondition_init(void) {
 // called every 40ms
 void precondition_tick(void) {
     sm_tick(&precon_sm);
+    // after the tick, so a query answered between ticks reports the state the
+    // machine actually settled in rather than the one it was leaving
+    publish_status(&precon_sm);
+}
+
+void precondition_request_remote(precon_remote_action_t action) {
+    if (precondition_toggle_queue == NULL) {
+        return;
+    }
+    uint8_t queued = (uint8_t)action;
+    // Never block: this runs on whichever task took the BLE command. The queue
+    // is shared with the web UI button and keeps only the latest request.
+    xQueueOverwrite(precondition_toggle_queue, &queued);
+}
+
+bool precondition_get_status(precondition_status_t *out) {
+    if (out == NULL || status_queue == NULL) {
+        return false;
+    }
+
+    return xQueuePeek(status_queue, out, 0) == pdTRUE;
 }
 
 void precondition_can_rx_hook(twai_message_t *to_push, can_bus_t rx_bus) {
