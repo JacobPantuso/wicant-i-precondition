@@ -173,6 +173,31 @@ static void tick1(void) {
         (void)flush_pending_settings();
     }
 }
+
+static void batt_temp(int8_t min_c, int8_t max_c) {
+    uint8_t d[8] = {0};
+    d[0] = (uint8_t)min_c;
+    d[1] = (uint8_t)max_c;
+    rx_frame(0x152, d, CAN_BUS_0);
+}
+
+// A remote request only queues work; the machine applies it on the next tick.
+static void remote(precon_remote_action_t action) {
+    precondition_request_remote(action);
+    tick1();
+}
+
+static precondition_status_t status_now(void) {
+    precondition_status_t s;
+    CHECK(precondition_get_status(&s));
+    return s;
+}
+
+static void expect_remote_state(uint8_t expected) {
+    precondition_status_t s = status_now();
+    CHECK_MSG(s.state == expected, "expected remote state %u, got %u",
+              (unsigned)expected, (unsigned)s.state);
+}
 static void advance_us(int64_t us) {
     int64_t end = fake_now + us;
     while (fake_now < end) tick1();
@@ -1938,6 +1963,101 @@ static void run_utility_mode_without_ready(void) {
 }
 
 // ---- suite table ----
+// Remote activation (ELM327 ATXPC over BLE) alongside the button path.
+static void run_remote_trigger(void) {
+    precondition_init();
+    expect_state("idle");
+
+    // nothing published until the first tick has run
+    precondition_status_t s;
+    CHECK(!precondition_get_status(&s));
+    tick1();
+    s = status_now();
+    CHECK(s.state == PRECON_STATE_IDLE);
+    CHECK(s.car_status == PRECON_CAR_UNKNOWN);
+    CHECK(s.flags == 0);
+
+    // STOP with nothing running is a no-op, not a start
+    sent_count = 0;
+    remote(PRECON_REMOTE_STOP);
+    expect_state("idle");
+    CHECK(sent_count == 0);
+
+    // START runs the same burst the button does
+    remote(PRECON_REMOTE_START);
+    expect_state("start-burst");
+    expect_remote_state(PRECON_STATE_STARTING);
+
+    // a second START must not be read as "the other way" and stop the attempt
+    remote(PRECON_REMOTE_START);
+    CHECK(sm_in(&precon_sm, &S_REQUESTED));
+    CHECK(!sm_in(&precon_sm, &S_STOPPING));
+
+    advance_until_state("wait-starting", 1000000);
+    CHECK(sent_count == 6);
+    check_start_burst_msgs(0);
+    car_status(0x05, CAN_BUS_0);
+    expect_state("wait-started");
+    car_status(0x15, CAN_BUS_0);
+    expect_state("active");
+
+    car_power(true);
+    batt_temp(18, 24);
+    tick1();
+    s = status_now();
+    CHECK(s.state == PRECON_STATE_ACTIVE);
+    CHECK(s.car_status == PRECON_CAR_STARTED);
+    CHECK(s.seconds_remaining == 0);
+    CHECK(s.batt_min_c == 18 && s.batt_max_c == 24);
+    CHECK((s.flags & PRECON_FLAG_TEMP_VALID) != 0);
+    CHECK((s.flags & PRECON_FLAG_CAR_READY) != 0);
+    CHECK((s.flags & PRECON_FLAG_STATUS_FRAME) != 0);
+    CHECK((s.flags & PRECON_FLAG_BUTTON_HELD) == 0);
+
+    // STOP past the debounce window ends the session
+    fake_now += 2000000;
+    sent_count = 0;
+    remote(PRECON_REMOTE_STOP);
+    expect_state("stop-burst");
+    expect_remote_state(PRECON_STATE_STOPPING);
+    advance_us(240000);
+    check_stop_burst_msgs(0);
+    // the idle status frame ends the stop synchronously, from the rx hook. the
+    // snapshot is only republished on a tick, so it lags an rx-driven
+    // transition by up to one 40ms tick -- readers poll, they don't get an edge
+    car_status(0x01, CAN_BUS_0);
+    expect_state("idle");
+    expect_remote_state(PRECON_STATE_STOPPING);
+    tick1();
+    expect_remote_state(PRECON_STATE_IDLE);
+    CHECK(status_now().car_status == PRECON_CAR_IDLE);
+
+    // TOGGLE is the button's meaning: on from idle, off from a live request
+    remote(PRECON_REMOTE_TOGGLE);
+    expect_state("start-burst");
+    fake_now += 2000000;
+    remote(PRECON_REMOTE_TOGGLE);
+    CHECK(sm_in(&precon_sm, &S_STOPPING));
+
+    // the button still works while remote requests are in play
+    advance_until_state("idle", 60000000);
+    toggle();
+    expect_state("start-burst");
+    expect_remote_state(PRECON_STATE_IDLE);   // not republished until the next tick
+    tick1();
+    expect_remote_state(PRECON_STATE_STARTING);
+
+    // the request queue is shared with the web UI button and keeps only the
+    // latest request, so a burst of requests between ticks applies once
+    fake_now += 2000000;
+    for (int i = 0; i < 6; i++) {
+        precondition_request_remote(PRECON_REMOTE_STOP);
+    }
+    tick1();
+    CHECK(sm_in(&precon_sm, &S_STOPPING));
+}
+
+
 // each suite runs in its own forked process: the config snapshot, repeating
 // latch, fake NVS, and platform discovery flags all live in process statics
 typedef struct {
@@ -1989,6 +2109,7 @@ static const suite_t suites[] = {
     {"precondition once utility without READY", ONCE, PRESS_SHORT, run_utility_mode_without_ready},
     {"precondition continuous utility without READY", CONTINUOUS, PRESS_SHORT, run_utility_mode_without_ready},
     {"precondition persistent utility without READY", PERSISTENT, PRESS_SHORT, run_utility_mode_without_ready},
+    {"precondition remote trigger", ONCE, PRESS_SHORT, run_remote_trigger},
 };
 #define NUM_SUITES (sizeof(suites) / sizeof(suites[0]))
 
