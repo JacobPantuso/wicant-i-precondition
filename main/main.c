@@ -58,6 +58,7 @@
 #include "precondition.h"
 #include "beep.h"
 #include "sniff.h"
+#include "clusternav.h"
 #include "esp_heap_caps.h"
 #include "debug_logs.h"
 #include "debug_logs_config.h"
@@ -240,6 +241,7 @@ static void can_tx_task(void *pvParameters)
 		}
 	}
 }
+
 // Sink for sniff.c: one line per BLE TX queue item, so a sniff line can never
 // land in the middle of an ELM327 response. Refuses once the queue is nearly
 // full, keeping room for command replies: the app's ATXPC poll has to get
@@ -377,6 +379,29 @@ static void can_fwd_task(void *pvParameters)
 	}
 }
 
+// Sink for clusternav.c's multi-frame messages (0x6E7, 0x6DF, 0x680, 0x681):
+// cluster side only, and never waits, so
+// a full TX pool just holds the frame until the next pass of the CAN loop.
+static bool clusternav_can_sink(const twai_message_t *msg)
+{
+	twai_message_t copy = *msg;
+	return can_send(CAN_BUS_0, &copy, 0) == ESP_OK;
+}
+
+// Every forward hook, in priority order. Preconditioning's countdown owns
+// 0x4E8/0x4CC while a start or stop is in flight, so cluster nav only gets
+// frames preconditioning left alone. Both only rewrite CAN_BUS_0-bound frames
+// (the cluster side), so the same call serves parallel and bridge mode.
+static fwd_result_t fwd_hooks(twai_message_t *msg, can_bus_t fwd_bus)
+{
+	fwd_result_t result = precondition_fwd_hook(msg, fwd_bus);
+	if (result == FWD_PASSTHROUGH && fwd_bus == CAN_BUS_0)
+	{
+		result = clusternav_fwd(msg, esp_timer_get_time());
+	}
+	return result;
+}
+
 static void can_rx_task(void *pvParameters)
 {
 //	static uint32_t num_msg = 0;
@@ -424,15 +449,18 @@ static void can_rx_task(void *pvParameters)
 		
 		dev_status_wait_for_bits(DEV_AWAKE_BIT, portMAX_DELAY);
 
-		// Sniffer pacing: the precondition tick moved to its own task, but the
-		// sniffer is CAN-task-only (sniff_tick/sniff_rx share state), so it keeps
-		// a 40 ms cadence here.
+		// Sniffer and cluster-nav pacing: the precondition tick moved to its own
+		// task, but these are CAN-task-only (their tick/rx share state), so they
+		// keep a 40 ms cadence here.
 		static int64_t sniff_tick_last = 0;
 		int64_t sniff_now = esp_timer_get_time();
 		if ((sniff_now - sniff_tick_last) >= PRECONDITION_TICK_PERIOD_US) {
 			sniff_tick_last = sniff_now;
 			sniff_tick(sniff_now, ble_connected());
+			clusternav_tick(sniff_now, ble_connected());
 		}
+		// every pass, not the 40 ms tick: multi-frame messages go out ~5 ms apart
+		clusternav_poll(esp_timer_get_time());
 
 		// Block up to 10 ms for the first frame (keeps LED housekeeping above
 		// running when idle), then drain the backlog without waiting. This
@@ -466,7 +494,7 @@ static void can_rx_task(void *pvParameters)
                     // send is queued, never performed here, so a dead bus 1
                     // cannot throttle RX servicing or bus-0 GVRET streaming.
                     fwd_bus = (rx_bus == CAN_BUS_0) ? CAN_BUS_1 : CAN_BUS_0;
-                    fwd_result = precondition_fwd_hook(&fwd_msg, fwd_bus);
+                    fwd_result = fwd_hooks(&fwd_msg, fwd_bus);
                     fwd_wanted = (fwd_result != FWD_BLOCK);
                 }
                 else
@@ -474,10 +502,10 @@ static void can_rx_task(void *pvParameters)
                     // Parallel mode, single-bus builds and frames the guard keeps
                     // off the bridge: no bridging; inject a modified duplicate
                     // alongside the original, on the bus it arrived on.
-                    // precondition_fwd_hook only modifies CAR_BUS-bound frames,
-                    // so bus 1 traffic is left alone.
+                    // fwd_hooks only modify CAR_BUS-bound frames, so bus 1
+                    // traffic is left alone.
                     fwd_bus = rx_bus;
-                    fwd_result = precondition_fwd_hook(&fwd_msg, fwd_bus);
+                    fwd_result = fwd_hooks(&fwd_msg, fwd_bus);
                     fwd_wanted = (fwd_result == FWD_MODIFIED);
                 }
                 if (fwd_wanted)
@@ -724,6 +752,7 @@ void app_main(void)
 	beep_init();
 	precondition_init();
 	sniff_init(sniff_ble_sink);
+	clusternav_init(clusternav_can_sink);
 	slcan_init(&send_to_host);
 
 	int8_t can_datarate = config_server_get_can_rate();
