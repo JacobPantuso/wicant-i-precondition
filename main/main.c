@@ -57,6 +57,7 @@
 #include "dev_status.h"
 #include "precondition.h"
 #include "beep.h"
+#include "sniff.h"
 #include "esp_heap_caps.h"
 #include "debug_logs.h"
 #include "debug_logs_config.h"
@@ -239,6 +240,26 @@ static void can_tx_task(void *pvParameters)
 		}
 	}
 }
+// Sink for sniff.c: one line per BLE TX queue item, so a sniff line can never
+// land in the middle of an ELM327 response. Refuses once the queue is nearly
+// full, keeping room for command replies: the app's ATXPC poll has to get
+// through while a busy bus is streaming. can_rx_task is the only caller.
+#define SNIFF_BLE_QUEUE_RESERVE 10
+static bool sniff_ble_sink(const char *line, uint8_t len)
+{
+	static xdev_buffer sniff_buffer;
+
+	if (xmsg_ble_tx_queue == NULL || len > sizeof(sniff_buffer.ucElement)
+	    || uxQueueSpacesAvailable(xmsg_ble_tx_queue) <= SNIFF_BLE_QUEUE_RESERVE)
+	{
+		return false;
+	}
+	memcpy(sniff_buffer.ucElement, line, len);
+	sniff_buffer.usLen = len;
+	sniff_buffer.dev_channel = DEV_BLE;
+	return xQueueSend(xmsg_ble_tx_queue, &sniff_buffer, 0) == pdTRUE;
+}
+
 #define HEAP_CAPS   (MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)
 #define PRECONDITION_TICK_PERIOD_US 40000
 #define PRECONDITION_TASK_STACK_SIZE (3 * 1024)
@@ -403,6 +424,16 @@ static void can_rx_task(void *pvParameters)
 		
 		dev_status_wait_for_bits(DEV_AWAKE_BIT, portMAX_DELAY);
 
+		// Sniffer pacing: the precondition tick moved to its own task, but the
+		// sniffer is CAN-task-only (sniff_tick/sniff_rx share state), so it keeps
+		// a 40 ms cadence here.
+		static int64_t sniff_tick_last = 0;
+		int64_t sniff_now = esp_timer_get_time();
+		if ((sniff_now - sniff_tick_last) >= PRECONDITION_TICK_PERIOD_US) {
+			sniff_tick_last = sniff_now;
+			sniff_tick(sniff_now, ble_connected());
+		}
+
 		// Block up to 10 ms for the first frame (keeps LED housekeeping above
 		// running when idle), then drain the backlog without waiting. This
 		// blocking is what makes prio 7 safe: the task only outranks the TCP
@@ -417,6 +448,10 @@ static void can_rx_task(void *pvParameters)
             // the single-bus protocols (slcan/realdash/elm327/mqtt) see
             // CAN_BUS_0 traffic only.
             precondition_can_rx_hook(&rx_msg, rx_bus);
+            if (rx_bus == CAN_BUS_0 && ble_connected())
+            {
+                sniff_rx(&rx_msg, esp_timer_get_time());
+            }
             {
                 twai_message_t fwd_msg = rx_msg;
                 can_bus_t fwd_bus;
@@ -688,6 +723,7 @@ void app_main(void)
 	// These services read wiring and preconditioning settings during initialization.
 	beep_init();
 	precondition_init();
+	sniff_init(sniff_ble_sink);
 	slcan_init(&send_to_host);
 
 	int8_t can_datarate = config_server_get_can_rate();
