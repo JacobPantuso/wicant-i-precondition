@@ -29,6 +29,7 @@
 #include "driver/gpio.h"
 #include "esp_log.h"
 #include <string.h>
+#include <stdio.h>
 #include "esp_timer.h"
 #include "comm_server.h"
 #include "lwip/sockets.h"
@@ -263,6 +264,52 @@ static bool sniff_ble_sink(const char *line, uint8_t len)
 	return xQueueSend(xmsg_ble_tx_queue, &sniff_buffer, 0) == pdTRUE;
 }
 
+// Pushes the preconditioning status to the app the moment it changes, in the
+// ATXPC reply's own format behind the '$' that marks an unsolicited line, so a
+// session started or stopped from the car's own button shows up at once
+// instead of at the app's next 30 s poll. The first tick of each BLE connection
+// sends the current state. can_rx_task only.
+static void precondition_push_status(bool link_up)
+{
+	static precondition_status_t last;
+	static bool sent = false;
+	precondition_status_t now;
+
+	if (!link_up)
+	{
+		sent = false;
+		return;
+	}
+	if (!precondition_get_status(&now))
+	{
+		return;
+	}
+	// Field by field: the struct has padding, which memcmp would compare too.
+	if (sent && now.state == last.state && now.car_status == last.car_status
+	    && now.seconds_remaining == last.seconds_remaining
+	    && now.batt_min_c == last.batt_min_c && now.batt_max_c == last.batt_max_c
+	    && now.flags == last.flags)
+	{
+		return;
+	}
+
+	char line[48];
+	int len = snprintf(line, sizeof(line), "$XPC:%u,%u,%u,%d,%d,%u\r",
+	                   (unsigned)now.state, (unsigned)now.car_status,
+	                   (unsigned)now.seconds_remaining, (int)now.batt_min_c,
+	                   (int)now.batt_max_c, (unsigned)now.flags);
+	if (len <= 0 || len >= (int)sizeof(line))
+	{
+		return;
+	}
+	// Remembered only once it's queued, so a full queue retries next tick.
+	if (sniff_ble_sink(line, (uint8_t)len))
+	{
+		last = now;
+		sent = true;
+	}
+}
+
 #define HEAP_CAPS   (MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)
 #define PRECONDITION_TICK_PERIOD_US 40000
 #define PRECONDITION_TASK_STACK_SIZE (3 * 1024)
@@ -450,13 +497,14 @@ static void can_rx_task(void *pvParameters)
 		
 		dev_status_wait_for_bits(DEV_AWAKE_BIT, portMAX_DELAY);
 
-		// Sniffer, cluster-nav and body-command pacing: the precondition tick moved to its own
+		// Status push, sniffer, cluster-nav and body-command pacing: the precondition tick moved to its own
 		// task, but these are CAN-task-only (their tick/rx share state), so they
 		// keep a 40 ms cadence here.
 		static int64_t sniff_tick_last = 0;
 		int64_t sniff_now = esp_timer_get_time();
 		if ((sniff_now - sniff_tick_last) >= PRECONDITION_TICK_PERIOD_US) {
 			sniff_tick_last = sniff_now;
+			precondition_push_status(ble_connected());
 			sniff_tick(sniff_now, ble_connected());
 			clusternav_tick(sniff_now, ble_connected());
 			bodycmd_tick(ble_connected());
