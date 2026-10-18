@@ -497,13 +497,15 @@ static void can_rx_task(void *pvParameters)
 		
 		dev_status_wait_for_bits(DEV_AWAKE_BIT, portMAX_DELAY);
 
-		// Status push, sniffer, cluster-nav and body-command pacing: the precondition tick moved to its own
+		// Display suppression, status push, sniffer, cluster-nav and body-command pacing: the precondition tick moved to its own
 		// task, but these are CAN-task-only (their tick/rx share state), so they
 		// keep a 40 ms cadence here.
 		static int64_t sniff_tick_last = 0;
 		int64_t sniff_now = esp_timer_get_time();
 		if ((sniff_now - sniff_tick_last) >= PRECONDITION_TICK_PERIOD_US) {
 			sniff_tick_last = sniff_now;
+			// The app shows the countdown on CarPlay while it's connected.
+			precondition_set_display_suppressed(ble_connected());
 			precondition_push_status(ble_connected());
 			sniff_tick(sniff_now, ble_connected());
 			clusternav_tick(sniff_now, ble_connected());
