@@ -63,6 +63,7 @@
 #include "update_mode.h"
 #include "bodycmd.h"
 #include "unlockauth.h"
+#include "autolock.h"
 #include "esp_heap_caps.h"
 #include "debug_logs.h"
 #include "debug_logs_config.h"
@@ -499,7 +500,7 @@ static void can_rx_task(void *pvParameters)
 		
 		dev_status_wait_for_bits(DEV_AWAKE_BIT, portMAX_DELAY);
 
-		// Display suppression, status push, sniffer, cluster-nav and body-command pacing: the precondition tick moved to its own
+		// Display suppression, status push, sniffer, cluster-nav and body-command and auto-lock pacing: the precondition tick moved to its own
 		// task, but these are CAN-task-only (their tick/rx share state), so they
 		// keep a 40 ms cadence here.
 		static int64_t sniff_tick_last = 0;
@@ -512,6 +513,7 @@ static void can_rx_task(void *pvParameters)
 			sniff_tick(sniff_now, ble_connected());
 			clusternav_tick(sniff_now, ble_connected());
 			bodycmd_tick(ble_connected());
+			autolock_tick();
 		}
 		// every pass, not the 40 ms tick: multi-frame messages go out ~5 ms apart
 		clusternav_poll(esp_timer_get_time());
@@ -752,6 +754,7 @@ void app_main(void)
 	dev_status_set_bits(DEV_AWAKE_BIT);
     ESP_ERROR_CHECK(nvs_flash_init());
     unlockauth_init();
+    autolock_init();
     ESP_ERROR_CHECK(esp_netif_init());
     ESP_ERROR_CHECK(esp_event_loop_create_default());
 
