@@ -115,4 +115,9 @@ typedef struct {
 // False until the first tick has published a snapshot.
 bool precondition_get_status(precondition_status_t *out);
 
+// car_in_ready(), except a power-status frame (0x038, or the 29-bit 0x00C03503
+// on Ioniq 6) that used to repeat and has gone quiet for 3 s counts as off: the
+// bus can sleep before the "off" frame arrives.
+bool car_in_ready_fresh(void);
+
 #endif

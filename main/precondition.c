@@ -1458,6 +1458,27 @@ static void precondition_global_tick(sm_t *sm) {
     push_precondition_state();
 }
 
+// When the last 0x038 frame arrived, and whether it repeats. A car that's
+// switched off can put the bus to sleep before its "off" frame gets here,
+// which left car_in_ready() true for good: the disconnect auto-lock then
+// never armed, or held at fire time (2026-11-08 21:45). Only a frame seen to
+// repeat can go stale, so a car that sends it on change only behaves as
+// before. car_in_ready() itself is unchanged; autolock.c reads the fresh one.
+// Fed by every power-status frame (IS_POWER_STATUS_FRAME: 0x038 and the Ioniq 6
+// 29-bit 0x00C03503), from the CAN rx task.
+#define POWER_FRAME_STALE_MS  3000U
+#define POWER_FRAME_REPEAT_MS 2000U
+static volatile uint32_t power_frame_last_ms;
+static volatile bool power_frame_repeats;
+
+static void note_power_frame(void) {
+    uint32_t now = (uint32_t)(esp_timer_get_time() / 1000);
+    if (power_frame_last_ms != 0 && now - power_frame_last_ms < POWER_FRAME_REPEAT_MS) {
+        power_frame_repeats = true;
+    }
+    power_frame_last_ms = now;
+}
+
 static void precondition_global_rx(sm_t *sm, const twai_message_t *to_push, can_bus_t rx_bus) {
     track_popup_rx(to_push, rx_bus);
 
@@ -1470,6 +1491,7 @@ static void precondition_global_rx(sm_t *sm, const twai_message_t *to_push, can_
                                ? READY_STATUS_READY : READY_STATUS_NOT_READY;
         // UNKNOWN counts as not-ready, preserving the plain-bool edge behavior:
         // the first frame fires an event only if it reports READY
+        note_power_frame();
         bool was_ready = car_in_ready();
         bool is_ready = ready == READY_STATUS_READY;
         atomic_store_explicit(&platform.ready_status, ready, memory_order_relaxed);
@@ -1757,4 +1779,11 @@ bool precondition_get_car_model(egmp_car_model_t *out) {
 bool car_in_ready(void) {
     return atomic_load_explicit(&platform.ready_status, memory_order_relaxed)
            == READY_STATUS_READY;
+}
+
+bool car_in_ready_fresh(void) {
+    if (!car_in_ready()) return false;
+    if (!power_frame_repeats) return true;
+    uint32_t now = (uint32_t)(esp_timer_get_time() / 1000);
+    return now - power_frame_last_ms < POWER_FRAME_STALE_MS;
 }
