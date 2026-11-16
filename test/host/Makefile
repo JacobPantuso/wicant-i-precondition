@@ -25,7 +25,7 @@ FW_FILES := utf8_utf16_converter.c utf8_utf16_converter.h hsm.c hsm.h beep.c bee
 	isotp_tx.c isotp_tx.h track_popup.c track_popup.h \
 	precondition.c precondition.h persistent_settings.c persistent_settings.h \
 	slcan.c slcan.h sniff.c sniff.h clusternav.c clusternav.h bodycmd.c bodycmd.h \
-	autolock.c autolock.h unlockauth.h types.h
+	approach.c approach.h autolock.c autolock.h unlockauth.h types.h
 # firmware sources linked into every test binary (tests that #include a
 # source instead, for introspection, don't list it here)
 LINK_SRCS := build/src/hsm.c
