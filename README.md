@@ -25,18 +25,15 @@ Each release has two files for the WiCAN-OBD-C3 (V300):
 
 | File | Use it for |
 |------|------------|
-| `wican-fw_obd_<version>.bin` | A Wi-Fi update from the WiCAN's web page. Use this one. |
-| `wican-fw_obd_<version>-full.bin` | A USB flash, for a WiCAN that won't boot. |
-
-`obd` in the name marks a build for the WiCAN-OBD-C3. The WiCAN refuses a file
-built for another board, such as an `eb-fd` one.
+| `numen-wican-<version>.bin` | A Wi-Fi update from the WiCAN's web page. Use this one. |
+| `numen-wican-<version>-full.bin` | A USB flash, for a WiCAN that won't boot. |
 
 ### Over Wi-Fi (any phone or computer)
 
 1. Power the WiCAN (plugged into the harness with the car on, or USB-C).
 2. Join its Wi-Fi network, `WiCAN_xxxxxxxxxxxx`. The default password is `@meatpi#`.
 3. Open http://192.168.80.1, go to the firmware update section, and upload
-   `wican-fw_obd_<version>.bin`.
+   `numen-wican-<version>.bin`.
 4. Wait for it to restart, about a minute.
 
 Once Numen is paired, later updates install from the app:
@@ -46,7 +43,7 @@ Once Numen is paired, later updates install from the app:
 
 1. Connect the WiCAN by USB-C to a computer with Chrome or Edge.
 2. Open the [ESP web flasher](https://espressif.github.io/esptool-js/) and connect at 115200 baud.
-3. Flash `wican-fw_obd_<version>-full.bin` at address `0x0`.
+3. Flash `numen-wican-<version>-full.bin` at address `0x0`.
 
 A USB flash erases the WiCAN's settings, so set it up again on its web page.
 
