@@ -120,12 +120,16 @@ static void expect_state(const char *name) {
               "expected state %s, got %s", name, precon_sm.current->name);
 }
 
-static void rx_frame(uint32_t id, const uint8_t d[8], can_bus_t bus) {
+static void rx_frame_len(uint32_t id, const uint8_t *d, uint8_t len, can_bus_t bus) {
     twai_message_t f = {0};
     f.identifier = id;
-    f.data_length_code = 8;
+    f.data_length_code = len;
     memcpy(f.data, d, 8);
     precondition_can_rx_hook(&f, bus);
+}
+
+static void rx_frame(uint32_t id, const uint8_t d[8], can_bus_t bus) {
+    rx_frame_len(id, d, 8, bus);
 }
 
 static void press(void)   { uint8_t d[8] = {0}; d[5] = 0x10; rx_frame(0x448, d, CAN_BUS_0); }
@@ -138,10 +142,12 @@ static void ioniq6_status(uint8_t b, can_bus_t bus) { uint8_t d[8] = {0}; d[1] =
 static void car_power(bool ready) { uint8_t d[8] = {0}; d[0] = ready ? 0x04 : 0x00; rx_frame(0x038, d, CAN_BUS_0); }
 // Ioniq 6 carries the power status on the 29-bit 0x00C03503 (the CCU-hub remap
 // of the 11-bit 0x038). Byte 0's low nibble reads 0x04 in READY and 0x01 awake
-// but off, so this takes the raw byte rather than a bool.
-static void ioniq6_power(uint8_t byte0, can_bus_t bus) {
+// but off; byte 1 carries the plug state (0x8D plugged in, 0xAB remote wake),
+// so this takes both raw bytes rather than a bool.
+static void ioniq6_power(uint8_t byte0, uint8_t byte1, can_bus_t bus) {
     uint8_t d[8] = {0};
     d[0] = byte0;
+    d[1] = byte1;
     rx_frame(0x00C03503, d, bus);
 }
 // Ioniq 5/EV6 broadcast battery temperature on 0x152 and SoC on 0x2FC; Ioniq 6
@@ -160,9 +166,22 @@ static void battery_soc_frame(uint32_t frame_id, uint8_t raw, can_bus_t bus) {
     uint8_t d[8] = {[7] = raw};
     rx_frame(frame_id, d, bus);
 }
+// Charging power is 0x30E byte 6 on Ioniq 5/EV6, and the same payload on the
+// 29-bit 0x0C030A04 CCU-hub remap used by the Ioniq 6.
+static void charging_power_frame(uint32_t frame_id, uint8_t kw, can_bus_t bus) {
+    uint8_t d[8] = {[6] = kw};
+    rx_frame(frame_id, d, bus);
+}
 static void battery_soc(uint8_t raw) {
     battery_soc_frame(0x2FC, raw, CAN_BUS_0);
 }
+// the car's latched battery conditioning mode, as its 200 ms 0x25D broadcast
+// reports it (0x80 = enabled, 0x40 = disabled)
+static void conditioning_mode_d6(uint8_t d6, can_bus_t bus) {
+    uint8_t d[8] = {[5] = d6};
+    rx_frame(0x25D, d, bus);
+}
+static void conditioning_mode(uint8_t d6) { conditioning_mode_d6(d6, CAN_BUS_0); }
 
 // Model the two firmware workers in deterministic order: the timing task runs
 // the state machine, then the lower-priority persistence task gets CPU time.
@@ -235,6 +254,25 @@ static void check_start_burst_msgs(int base) {
             expected[3] = 0xE0;
             expected[4] = 0x07;
         }
+        CHECK(sent[base + i].bus == CAR_BUS);
+        CHECK(sent[base + i].msg.identifier == 0x0C7);
+        CHECK(sent[base + i].msg.data_length_code == 8);
+        CHECK(memcmp(sent[base + i].msg.data, expected, sizeof(expected)) == 0);
+    }
+}
+
+static void check_conditioning_mode_burst_msgs(int base) {
+    bool recorded = base >= 0
+                    && base + (int)CONDITIONING_MODE_TICKS <= sent_count
+                    && base + (int)CONDITIONING_MODE_TICKS <= (int)(sizeof(sent) / sizeof(sent[0]));
+    CHECK(recorded);
+    if (!recorded) {
+        return;
+    }
+    for (int i = 0; i < (int)CONDITIONING_MODE_TICKS; i++) {
+        uint8_t expected[8] = {0};
+        expected[3] = (i < (int)CONDITIONING_MODE_PHASE1_TICKS) ? 0xF0 : 0xE0;
+        expected[4] = 0x07;
         CHECK(sent[base + i].bus == CAR_BUS);
         CHECK(sent[base + i].msg.identifier == 0x0C7);
         CHECK(sent[base + i].msg.data_length_code == 8);
@@ -708,6 +746,105 @@ static void run_ioniq6_battery_frames(void) {
           == (PRECONDITION_BLOCK_BATTERY_WARM | PRECONDITION_BLOCK_BATTERY_LOW_SOC));
 }
 
+// The power-status frame is published on every car-side frame from either
+// identifier, with the plug state decoded from both bytes together: byte 0's
+// ambiguous 0x06 nibble plus byte 1 0x8D, rather than byte 1 alone.
+static void run_car_power_state(void) {
+    precondition_init();
+    precondition_power_t power;
+    uint8_t d[8] = {0x06, 0x8D};
+
+    CHECK(!precondition_get_car_power(&power));
+    // car-side only, like the READY tracking
+    rx_frame(0x038, d, CAN_BUS_1);
+    CHECK(!precondition_get_car_power(&power));
+
+    fake_now = 123456;
+    rx_frame(0x038, d, CAN_BUS_0);
+    CHECK(precondition_get_car_power(&power));
+    CHECK(power.plugged_in);
+    CHECK(power.updated_at_us == fake_now);
+    CHECK(!car_in_ready());
+
+    // 0x06 also covers a remote wake: byte 1 0xAB is the VCU boot/wake
+    // transient (1-6 frames), not a plug state.
+    d[1] = 0xAB;
+    rx_frame(0x038, d, CAN_BUS_0);
+    CHECK(precondition_get_car_power(&power));
+    CHECK(!power.plugged_in);
+
+    // ON but not READY, unplugged
+    d[0] = 0x02;
+    d[1] = 0x00;
+    rx_frame(0x038, d, CAN_BUS_0);
+    CHECK(precondition_get_car_power(&power));
+    CHECK(!power.plugged_in);
+
+    // READY reads 0x04, and a repeated frame still refreshes the age
+    car_power(true);
+    fake_now += 1000;
+    car_power(true);
+    CHECK(precondition_get_car_power(&power));
+    CHECK(!power.plugged_in);
+    CHECK(power.updated_at_us == fake_now);
+
+    // The decode only accepts 0x8D together with byte 0's 0x06, so a READY
+    // (0x04) frame carrying 0x8D is not treated as plugged in.
+    d[0] = 0x04;
+    d[1] = 0x8D;
+    rx_frame(0x038, d, CAN_BUS_0);
+    CHECK(precondition_get_car_power(&power));
+    CHECK(!power.plugged_in);
+
+    // the Ioniq 6 identifier decodes the same way
+    ioniq6_power(0x06, 0x8D, CAN_BUS_0);
+    CHECK(precondition_get_car_power(&power));
+    CHECK(power.plugged_in);
+    ioniq6_power(0x06, 0xAB, CAN_BUS_0);
+    CHECK(precondition_get_car_power(&power));
+    CHECK(!power.plugged_in);
+}
+
+// Charging power is published from either identifier, car-side only, and a
+// frame too short for byte 6 is not decoded.
+static void run_charging_power(void) {
+    precondition_init();
+    precondition_charging_power_t power;
+
+    CHECK(!precondition_get_charging_power(&power));
+
+    // car-side only
+    charging_power_frame(0x30E, 120, CAN_BUS_1);
+    CHECK(!precondition_get_charging_power(&power));
+
+    fake_now = 654321;
+    charging_power_frame(0x30E, 120, CAN_BUS_0);
+    CHECK(precondition_get_charging_power(&power));
+    CHECK(power.kw == 120);
+    CHECK(power.updated_at_us == fake_now);
+
+    // 0 kW is a real reading while not charging, not a missing value
+    fake_now += 1000;
+    charging_power_frame(0x30E, 0, CAN_BUS_0);
+    CHECK(precondition_get_charging_power(&power));
+    CHECK(power.kw == 0);
+    CHECK(power.updated_at_us == fake_now);
+
+    // Ioniq 6 CCU-hub remap of 0x30E
+    charging_power_frame(0x0C030A04, 235, CAN_BUS_0);
+    CHECK(precondition_get_charging_power(&power));
+    CHECK(power.kw == 235);
+
+    // A frame too short for byte 6 leaves the last reading alone.
+    twai_message_t short_frame = {0};
+    short_frame.identifier = 0x30E;
+    short_frame.data_length_code = 6;
+    short_frame.data[6] = 99;
+    precondition_can_rx_hook(&short_frame, CAN_BUS_0);
+    CHECK(precondition_get_charging_power(&power));
+    CHECK(power.kw == 235);
+}
+
 // The Ioniq 6 form of the precondition status frame, 0x0A82AA03. It must drive
 // the state machine exactly like 0x2AD, and it is the only thing that identifies
 // an Ioniq 6 for the web UI's "auto" vehicle setting: a recognised status byte on
@@ -805,7 +942,7 @@ static void run_ioniq6_power_status(void) {
     CHECK(!car_in_ready());
 
     // Wrong bus: a head-unit copy of the Ioniq 6 id is not the car's READY.
-    ioniq6_power(0x04, CAN_BUS_1);
+    ioniq6_power(0x04, 0x00, CAN_BUS_1);
     CHECK(platform.ready_status == READY_STATUS_UNKNOWN);
     CHECK(!car_in_ready());
 
@@ -817,13 +954,13 @@ static void run_ioniq6_power_status(void) {
 
     // ...and the Ioniq 6 id sets READY from byte 0's low nibble, then drops it
     // again for the 0x01 an awake-but-off car reports.
-    ioniq6_power(0x04, CAN_BUS_0);
+    ioniq6_power(0x04, 0x00, CAN_BUS_0);
     CHECK(platform.ready_status == READY_STATUS_READY);
     CHECK(car_in_ready());
-    ioniq6_power(0x01, CAN_BUS_0);
+    ioniq6_power(0x01, 0x00, CAN_BUS_0);
     CHECK(platform.ready_status == READY_STATUS_NOT_READY);
     CHECK(!car_in_ready());
-    ioniq6_power(0x04, CAN_BUS_0);                 // READY again for the relaunch
+    ioniq6_power(0x04, 0x00, CAN_BUS_0);           // READY again for the relaunch
     CHECK(car_in_ready());
 
     // READY on this ID is what relaunches a persistent session: start one, take
@@ -836,7 +973,7 @@ static void run_ioniq6_power_status(void) {
     car_status(0x15, CAN_BUS_0);
     expect_state("active");
 
-    ioniq6_power(0x01, CAN_BUS_0);                 // car off
+    ioniq6_power(0x01, 0x00, CAN_BUS_0);           // car off
     expect_state("managed");
     CHECK(!car_in_ready());
     sent_count = 0;
@@ -844,13 +981,232 @@ static void run_ioniq6_power_status(void) {
     CHECK(sent_count == 0);                        // no nudge while not READY
     expect_state("managed");
 
-    ioniq6_power(0x04, CAN_BUS_0);                 // READY edge
+    ioniq6_power(0x04, 0x00, CAN_BUS_0);           // READY edge
     expect_state("car-start-delay");
     advance_us(PRECONDITION_CAR_START_DELAY_US - 40000);
     expect_state("car-start-delay");
     tick1();
     expect_state("start-burst");
     CHECK(requested.kind == ATTEMPT_CAR_START);
+}
+
+static void run_conditioning_mode_check(void) {
+    precondition_init();
+    platform.conditioning_mode = CONDITIONING_MODE_UNKNOWN;  // no 0x25D yet
+    expect_state("idle");
+
+    // Neither the head unit's copy nor a truncated frame is the car's report.
+    conditioning_mode_d6(0x80, CAN_BUS_1);
+    CHECK(platform.conditioning_mode == CONDITIONING_MODE_UNKNOWN);
+    uint8_t short_frame[8] = {0};
+    short_frame[5] = 0x80;
+    rx_frame_len(0x25D, short_frame, CONDITIONING_MODE_DATA_LENGTH - 1, CAN_BUS_0);
+    CHECK(platform.conditioning_mode == CONDITIONING_MODE_UNKNOWN);
+
+    // The Ioniq 6 CCU hub re-addresses the frame to 0x09425A03. Both ids are
+    // decoded, and the payload layout is unchanged, so the same bit decides.
+    uint8_t ioniq6_frame[8] = {0};
+    ioniq6_frame[5] = 0x80;
+    rx_frame(0x09425A03U, ioniq6_frame, CAN_BUS_0);
+    CHECK(platform.conditioning_mode == CONDITIONING_MODE_ENABLED);
+    ioniq6_frame[5] = 0x40;
+    rx_frame(0x09425A03U, ioniq6_frame, CAN_BUS_0);
+    CHECK(platform.conditioning_mode == CONDITIONING_MODE_DISABLED);
+    platform.conditioning_mode = CONDITIONING_MODE_UNKNOWN;  // back to the unknown case
+
+    // Unknown means "not confirmed enabled": the enable burst goes out first,
+    // and the start command waits for the car's report before leaving.
+    sent_count = 0;
+    toggle();
+    expect_state("start-burst");
+    for (int i = 0; i < (int)CONDITIONING_MODE_TICKS; i++) tick1();
+    CHECK(sent_count == (int)CONDITIONING_MODE_TICKS);
+    check_conditioning_mode_burst_msgs(0);
+    expect_state("wait-conditioning-mode");
+    conditioning_mode(0x80);                    // car confirms the enable
+    advance_us(2900000);                        // ...but it has to settle (~3 s)
+    CHECK(sent_count == (int)CONDITIONING_MODE_TICKS);
+    expect_state("wait-conditioning-mode");
+    advance_until_state("start-burst", 300000);  // settle over: routes to the start burst
+    for (int i = 0; i < (int)PRECONDITION_START_TICKS; i++) tick1();
+    CHECK(sent_count == (int)(CONDITIONING_MODE_TICKS + PRECONDITION_START_TICKS));
+    check_start_burst_msgs((int)CONDITIONING_MODE_TICKS);
+    expect_state("wait-starting");
+
+    // A disabled report gets the same treatment. The car's own reply lands
+    // mid-burst and must not truncate it.
+    fake_now += 2000000;                        // clear the start/stop debounce
+    toggle();
+    for (int i = 0; i < (int)PRECONDITION_STOP_TICKS; i++) tick1();
+    expect_state("idle");                       // no status frames: no stop retries
+    conditioning_mode(0x40);
+    CHECK(platform.conditioning_mode == CONDITIONING_MODE_DISABLED);
+    sent_count = 0;
+    toggle();
+    expect_state("start-burst");
+    for (int i = 0; i < (int)CONDITIONING_MODE_PHASE1_TICKS; i++) tick1();
+    CHECK(sent_count == (int)CONDITIONING_MODE_PHASE1_TICKS);
+    conditioning_mode(0x80);                    // car confirms the enable mid-burst
+    CHECK(platform.conditioning_mode == CONDITIONING_MODE_ENABLED);
+    for (int i = 0; i < (int)CONDITIONING_MODE_PHASE2_TICKS; i++) tick1();
+    CHECK(sent_count == (int)CONDITIONING_MODE_TICKS);
+    check_conditioning_mode_burst_msgs(0);
+    expect_state("wait-conditioning-mode");
+    // the confirmation was already reported: only the settle is left
+    advance_until_state("start-burst", CONDITIONING_MODE_SETTLE_US + 80000);
+    for (int i = 0; i < (int)PRECONDITION_START_TICKS; i++) tick1();
+    CHECK(sent_count == (int)(CONDITIONING_MODE_TICKS + PRECONDITION_START_TICKS));
+    check_start_burst_msgs((int)CONDITIONING_MODE_TICKS);
+    expect_state("wait-starting");
+
+    // An enabled report needs no enable burst, and the 10 s start retry
+    // re-checks the mode: the retry burst is bare.
+    car_status(0x01, CAN_BUS_0);                // status frames arm the retry path
+    sent_count = 0;
+    advance_until_state("start-burst", 11000000);
+    CHECK(requested.retries == 1);
+    for (int i = 0; i < (int)PRECONDITION_START_TICKS; i++) tick1();
+    CHECK(sent_count == (int)PRECONDITION_START_TICKS);
+    check_start_burst_msgs(0);
+    expect_state("wait-starting");
+
+    // A blocked attempt never turns the mode on: no frames at all.
+    car_power(true);
+    car_power(false);
+    expect_state("idle");
+    battery_soc(39);
+    conditioning_mode(0x40);
+    // The SoC blocker is car-imposed and outranks the mode-off one, so it is
+    // what the stop reports.
+    CHECK(precon_blockers
+          == (PRECONDITION_BLOCK_BATTERY_LOW_SOC | PRECONDITION_BLOCK_CONDITIONING_MODE_OFF));
+    sent_count = 0;
+    toggle();
+    expect_state("stop-burst");
+    CHECK(stopping.reason == STOP_REASON_START_BLOCKED);
+    CHECK(sent_count == 0);
+    for (int i = 0; i < (int)PRECONDITION_STOP_TICKS; i++) tick1();
+    CHECK(sent_count == (int)PRECONDITION_STOP_TICKS);
+    check_stop_burst_msgs(0);
+    expect_state("wait-stopped");
+    car_status(0x01, CAN_BUS_0);
+    expect_state("idle");
+}
+
+// Conditioning mode off is a blocker the firmware fixes itself: a start attempt
+// enables the mode before its first start frame, so the blocker must never stop
+// an attempt. It only names the failure once the mode stays off anyway.
+static void run_conditioning_mode_blocker(void) {
+    precondition_init();
+    platform.conditioning_mode = CONDITIONING_MODE_UNKNOWN;
+    expect_state("idle");
+    CHECK(precon_blockers == PRECONDITION_BLOCK_NONE);
+
+    // Only the car's own copy of 0x25D drives it.
+    conditioning_mode_d6(0x40, CAN_BUS_1);
+    CHECK(precon_blockers == PRECONDITION_BLOCK_NONE);
+    uint8_t short_frame[8];
+    memset(short_frame, 0x40, sizeof(short_frame));
+    rx_frame_len(0x25D, short_frame, CONDITIONING_MODE_DATA_LENGTH - 1, CAN_BUS_0);
+    CHECK(precon_blockers == PRECONDITION_BLOCK_NONE);
+    conditioning_mode(0x40);
+    CHECK(precon_blockers == PRECONDITION_BLOCK_CONDITIONING_MODE_OFF);
+    conditioning_mode(0x80);
+    CHECK(precon_blockers == PRECONDITION_BLOCK_NONE);
+
+    // A start attempt with the mode off still runs, enable phase first: the
+    // blocker must not make its own fix unreachable. The start command then
+    // waits for the car to report the mode on.
+    conditioning_mode(0x40);
+    CHECK(precon_blockers == PRECONDITION_BLOCK_CONDITIONING_MODE_OFF);
+    sent_count = 0;
+    toggle();
+    expect_state("start-burst");
+    for (int i = 0; i < (int)CONDITIONING_MODE_TICKS; i++) tick1();
+    CHECK(sent_count == (int)CONDITIONING_MODE_TICKS);
+    check_conditioning_mode_burst_msgs(0);
+    expect_state("wait-conditioning-mode");
+    conditioning_mode(0x80);                    // car confirms the enable
+    advance_until_state("start-burst", CONDITIONING_MODE_SETTLE_US + 80000);
+    for (int i = 0; i < (int)PRECONDITION_START_TICKS; i++) tick1();
+    CHECK(sent_count == (int)(CONDITIONING_MODE_TICKS + PRECONDITION_START_TICKS));
+    check_start_burst_msgs((int)CONDITIONING_MODE_TICKS);
+    expect_state("wait-starting");
+
+    // Nor does it stop the retries, which are how the enable gets retried. A car
+    // that never reports the mode cannot hold the start command back for good:
+    // after the confirmation timeout the burst sends the start sequence instead
+    // of looping on the enable. When the retries run out the mode is what gets
+    // named, not the retry budget.
+    car_status(0x01, CAN_BUS_0);                // status frames arm the retry path
+    conditioning_mode(0x40);                    // the enable never takes
+    for (int r = 1; r <= 4; r++) {
+        advance_until_state("start-burst", 11000000);
+        CHECK(requested.retries == r);
+        sent_count = 0;
+        for (int i = 0; i < (int)CONDITIONING_MODE_TICKS; i++) tick1();
+        CHECK(sent_count == (int)CONDITIONING_MODE_TICKS);
+        check_conditioning_mode_burst_msgs(0);
+        expect_state("wait-conditioning-mode");
+        advance_until_state("start-burst", (int64_t)CONDITIONING_MODE_CONFIRM_TIMEOUT_US + 80000);
+        for (int i = 0; i < (int)PRECONDITION_START_TICKS; i++) tick1();
+        CHECK(sent_count == (int)(CONDITIONING_MODE_TICKS + PRECONDITION_START_TICKS));
+        check_start_burst_msgs((int)CONDITIONING_MODE_TICKS);
+        expect_state("wait-starting");
+    }
+    advance_until_state("stop-burst", 11000000);
+    CHECK(stopping.reason == STOP_REASON_RETRIES_EXHAUSTED);
+    CHECK(strcmp(popup_text, "‼ Once: start failed (cond. mode off)") == 0);
+    for (int i = 0; i < (int)PRECONDITION_STOP_TICKS; i++) tick1();
+    expect_state("wait-stopped");
+    car_status(0x01, CAN_BUS_0);
+    expect_state("idle");
+
+    // A running session whose mode disappears stops with that reason named.
+    conditioning_mode(0x80);
+    CHECK(precon_blockers == PRECONDITION_BLOCK_NONE);
+    toggle();
+    for (int i = 0; i < (int)PRECONDITION_START_TICKS; i++) tick1();
+    car_status(0x15, CAN_BUS_0);
+    expect_state("active");
+    int popups_before = popup_show_count;
+    conditioning_mode(0x40);                    // car reports the mode off...
+    car_status(0x01, CAN_BUS_0);                // ...and the session idle
+    expect_state("stop-burst");
+    CHECK(stopping.reason == STOP_REASON_CONDITIONING_MODE_OFF);
+    CHECK(popup_show_count == popups_before + 1);
+    CHECK(strcmp(popup_text, "⚠ Once: stopping (cond. mode off)") == 0);
+}
+
+// In a repeating mode the mode-off blocker must not hold back the periodic
+// nudge: the nudge is what retries the enable.
+static void run_conditioning_mode_blocker_repeating(void) {
+    precondition_init();
+    platform.conditioning_mode = CONDITIONING_MODE_UNKNOWN;
+    car_power(true);
+    toggle();
+    for (int i = 0; i < (int)CONDITIONING_MODE_TICKS; i++) tick1();
+    expect_state("wait-conditioning-mode");
+    conditioning_mode(0x80);                    // car confirms the enable
+    advance_until_state("start-burst", CONDITIONING_MODE_SETTLE_US + 80000);
+    for (int i = 0; i < (int)PRECONDITION_START_TICKS; i++) tick1();
+    car_status(0x15, CAN_BUS_0);
+    expect_state("active");
+    car_status(0x01, CAN_BUS_0);
+    expect_state("managed");
+
+    conditioning_mode(0x40);
+    CHECK(precon_blockers == PRECONDITION_BLOCK_CONDITIONING_MODE_OFF);
+    sent_count = 0;
+    advance_until_state("start-burst", 302000000LL);
+    CHECK(requested.kind == ATTEMPT_PERIODIC);
+    for (int i = 0; i < (int)CONDITIONING_MODE_TICKS; i++) tick1();
+    check_conditioning_mode_burst_msgs(0);
+    expect_state("wait-conditioning-mode");
+    advance_until_state("start-burst", (int64_t)CONDITIONING_MODE_CONFIRM_TIMEOUT_US + 80000);
+    for (int i = 0; i < (int)PRECONDITION_START_TICKS; i++) tick1();
+    CHECK(sent_count == (int)(CONDITIONING_MODE_TICKS + PRECONDITION_START_TICKS));
+    check_start_burst_msgs((int)CONDITIONING_MODE_TICKS);
 }
 
 static void run_automatic_temperature_cutoff(void) {
@@ -2136,6 +2492,11 @@ static const suite_t suites[] = {
     {"precondition Ioniq 6 status frame", ONCE, PRESS_SHORT, run_ioniq6_status_frame},
     {"precondition Ioniq 6 start timeout", ONCE, PRESS_SHORT, run_ioniq6_start_timeout},
     {"precondition Ioniq 6 power status", PERSISTENT, PRESS_SHORT, run_ioniq6_power_status},
+    {"precondition conditioning mode check", ONCE, PRESS_SHORT, run_conditioning_mode_check},
+    {"precondition conditioning mode blocker", ONCE, PRESS_SHORT, run_conditioning_mode_blocker},
+    {"precondition conditioning mode blocker repeating", CONTINUOUS, PRESS_SHORT, run_conditioning_mode_blocker_repeating},
+    {"precondition car power state", ONCE, PRESS_SHORT, run_car_power_state},
+    {"precondition charging power", ONCE, PRESS_SHORT, run_charging_power},
     {"precondition automatic temperature cutoff", CONTINUOUS, PRESS_SHORT, run_automatic_temperature_cutoff},
     {"precondition persistent temperature cutoff", PERSISTENT, PRESS_SHORT, run_automatic_temperature_cutoff},
     {"precondition continuous cool wait", CONTINUOUS, PRESS_SHORT, run_managed_cool_wait},
@@ -2180,6 +2541,11 @@ static int run_suite(const suite_t *s) {
 #endif
     cfg_mode = s->mode;
     cfg_press = s->press;
+    // Steady-state model: the car broadcasts 0x25D every 200 ms, so by the time
+    // a button is pressed the battery conditioning mode is always known. Default
+    // to "enabled" so the other suites exercise the plain start burst; the
+    // conditioning-mode suite seeds its own reading instead.
+    platform.conditioning_mode = CONDITIONING_MODE_ENABLED;
     s->fn();
     return test_report(s->name);
 }
