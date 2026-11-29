@@ -1478,9 +1478,15 @@ static char* elm327_precon_setup(const char* command_str)
  *
  *   ATXOTA   -> XOTA:<ssid>,<password>, then reboots 500 ms later
  *
- * ATXVER - the running build, as the app compares it with the one it ships.
+ * ATXVER - the running build and board, so the app sends only an image
+ * built for this board and compares versions with the one it ships.
  *
- *   ATXVER   -> XVER:<version>   (git describe, e.g. v420_eb-012-beta-24-g95bd2a9)
+ *   ATXVER   -> XVER:<version>,<board>
+ *               (git describe, e.g. XVER:v420_eb-012-beta-24-g95bd2a9,obd)
+ *
+ * <board> is the image's own wican-fw_<board>_ prefix, the token the
+ * update paths compare: "obd" on the V300, "eb-fd" on the EB-FD. Older
+ * builds answer XVER:<version> alone and say nothing about the board.
  */
 static char* elm327_update_mode(const char* command_str)
 {
@@ -1495,9 +1501,20 @@ static char* elm327_update_mode(const char* command_str)
 
 static char* elm327_version(const char* command_str)
 {
-	static char response[48];
+	static char response[64];
 	if (command_str[4] != 0) return NULL;
-	snprintf(response, sizeof(response), "XVER:%s", esp_app_get_description()->version);
+	const esp_app_desc_t *app = esp_app_get_description();
+	// The board as the image name carries it: wican-fw_<board>_<version>.
+	static const char prefix[] = "wican-fw_";
+	const char *board = "";
+	int board_len = 0;
+	if (strncmp(app->project_name, prefix, sizeof(prefix) - 1) == 0)
+	{
+		board = app->project_name + sizeof(prefix) - 1;
+		const char *end = strchr(board, '_');
+		board_len = end != NULL ? (int)(end - board) : 0;
+	}
+	snprintf(response, sizeof(response), "XVER:%s,%.*s", app->version, board_len, board);
 	return response;
 }
 
