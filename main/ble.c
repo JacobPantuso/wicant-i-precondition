@@ -541,10 +541,10 @@ static void gatts_profile_event_handler(esp_gatts_cb_event_t event,
 
             if(profile_handle_table[IDX_CHAR_VAL_A] == param->write.handle)
             {
-				// Clamped: a write longer than the buffer used to overrun it and
-				// wedge command handling until reboot. The ELM327 parser joins
-				// split writes at the CR, so clients must send long commands in
-				// pieces of DEV_BUFFER_LENGTH bytes or fewer.
+				// Clamped: the characteristic takes up to 244 bytes for
+				// firmware images, but a command buffer holds
+				// DEV_BUFFER_LENGTH. The ELM327 parser joins split writes at
+				// the CR, so clients send long commands in pieces.
 				uint16_t len = param->write.len;
 				if (len > DEV_BUFFER_LENGTH)
 				{

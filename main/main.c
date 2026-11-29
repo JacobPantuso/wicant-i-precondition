@@ -41,6 +41,7 @@
 #include "slcan.h"
 #include "can.h"
 #include "ble.h"
+#include "ble_ota.h"
 #include "wifi_network.h"
 #include "esp_mac.h"
 #include "esp_ota_ops.h"
@@ -375,19 +376,26 @@ static void precondition_task_start(void)
 // can_send(). A dead or slow target bus (MCP2518FD error-passive at startup,
 // 14 ms SPI transfers) must not block the RX task: dropping a forwarded frame
 // is preferable to dropping bus-0 traffic and the GVRET stream.
+//
+// Only two-bus (MITM) builds need any of this. A single-bus build has no second
+// bus to forward to, so it injects a modified duplicate straight from the RX
+// task. The queue and its task cost 6 KB of queue plus a 3 KB stack, and on the
+// 4 MB single-bus board (OBD-C3) those 9 KB were the difference between the
+// config page loading and the WiFi driver running out of packet buffers
+// mid-page.
 // ---------------------------------------------------------------------------
-#define CAN_FWD_QUEUE_LEN 256
 #define CAN_FWD_DROP_LOG_INTERVAL_US (60LL * 1000 * 1000)
+
+#if CAN_BUS_COUNT > 1
+#define CAN_FWD_QUEUE_LEN 256
 typedef struct {
 	twai_message_t message;
 	can_bus_t bus;
-	// Bridged (MITM) frame: sent with can_bridge_send() so the wire guard
-	// doesn't treat our own forwarding as ours. Same-bus injections (parallel
-	// mode, precondition duplicates) go out as can_send().
-	bool bridged;
 } can_fwd_item_t;
 
 static QueueHandle_t can_fwd_queue = NULL;
+#endif
+
 static uint32_t can_fwd_dropped = 0;
 static int64_t can_fwd_drop_log_us = 0;
 
@@ -406,6 +414,7 @@ static void can_fwd_count_drop(const char *why)
 	}
 }
 
+#if CAN_BUS_COUNT > 1
 static void can_fwd_task(void *pvParameters)
 {
 	(void)pvParameters;
@@ -421,15 +430,14 @@ static void can_fwd_task(void *pvParameters)
 			can_fwd_count_drop("target bus not forwardable");
 			continue;
 		}
-		esp_err_t err = item.bridged
-			? can_bridge_send(item.bus, &item.message, pdMS_TO_TICKS(2))
-			: can_send(item.bus, &item.message, pdMS_TO_TICKS(2));
+		esp_err_t err = can_send(item.bus, &item.message, pdMS_TO_TICKS(2));
 		if (err != ESP_OK)
 		{
 			can_fwd_count_drop("send failed");
 		}
 	}
 }
+#endif /* CAN_BUS_COUNT > 1 */
 
 // Sink for clusternav.c's multi-frame messages (0x6E7, 0x6DF, 0x680, 0x681):
 // cluster side only, and never waits, so
@@ -542,10 +550,7 @@ static void can_rx_task(void *pvParameters)
                 can_bus_t fwd_bus;
                 fwd_result_t fwd_result;
                 bool fwd_wanted;
-                // The guard keeps a frame off the bridge if the buses turn
-                // out to share a wire, or if it's one of our own coming back
-                const bool bridged = fwd_bridge_en && can_bridge_check(&rx_msg, rx_bus);
-                if (bridged)
+                if (fwd_bridge_en)
                 {
                     // MITM bridge: forward all traffic to the other bus. The
                     // send is queued, never performed here, so a dead bus 1
@@ -556,11 +561,11 @@ static void can_rx_task(void *pvParameters)
                 }
                 else
                 {
-                    // Parallel mode, single-bus builds and frames the guard keeps
-                    // off the bridge: no bridging; inject a modified duplicate
-                    // alongside the original, on the bus it arrived on.
-                    // fwd_hooks only modify CAR_BUS-bound frames, so bus 1
-                    // traffic is left alone.
+                    // Parallel mode and single-bus builds: no bridging; inject a
+                    // modified duplicate alongside the original, on the bus it
+                    // arrived on.
+                    // precondition_fwd_hook only modifies CAR_BUS-bound frames,
+                    // so bus 1 traffic is left alone.
                     fwd_bus = rx_bus;
                     fwd_result = fwd_hooks(&fwd_msg, fwd_bus);
                     fwd_wanted = (fwd_result == FWD_MODIFIED);
@@ -571,12 +576,12 @@ static void can_rx_task(void *pvParameters)
                     {
                         can_fwd_count_drop("target bus not forwardable");
                     }
+#if CAN_BUS_COUNT > 1
                     else
                     {
                         can_fwd_item_t fwd_item = {
                             .message = fwd_msg,
                             .bus = fwd_bus,
-                            .bridged = bridged,
                         };
                         if (can_fwd_queue == NULL ||
                             xQueueSend(can_fwd_queue, &fwd_item, 0) != pdTRUE)
@@ -584,6 +589,16 @@ static void can_rx_task(void *pvParameters)
                             can_fwd_count_drop("forward queue full");
                         }
                     }
+#else
+                    else if (can_send(fwd_bus, &fwd_msg, pdMS_TO_TICKS(2)) != ESP_OK)
+                    {
+                        // Single-bus: no forwarding task, so the modified
+                        // duplicate goes out from here. can_send() fails fast
+                        // (2 ms) rather than blocking the RX task on a stalled
+                        // bus.
+                        can_fwd_count_drop("send failed");
+                    }
+#endif
                 }
             }
 //        	num_msg++;
@@ -833,6 +848,7 @@ void app_main(void)
 	// 256-entry RX queue filled during boot in the can_re log (255 bus-0
 	// and 38 bus-1 frames dropped) because can_rx_task was created after
 	// the transports and Wi-Fi started.
+#if CAN_BUS_COUNT > 1
 	can_fwd_queue = xQueueCreate(CAN_FWD_QUEUE_LEN, sizeof(can_fwd_item_t));
 	if (can_fwd_queue != NULL)
 	{
@@ -842,6 +858,7 @@ void app_main(void)
 	{
 		ESP_LOGE(TAG, "can_fwd_queue create failed; forwarding disabled");
 	}
+#endif /* CAN_BUS_COUNT > 1 */
 
 	// Prio 7: the CAN datapath must preempt the TCP streaming tasks (prio 5)
 	// instead of timeslicing with them. Safe only because can_rx_task blocks

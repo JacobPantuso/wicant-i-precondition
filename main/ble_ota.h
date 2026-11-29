@@ -1,5 +1,5 @@
 /*
- * Firmware update over BLE, for the Numen app; see ble_ota.c.
+ * Firmware update over BLE; see ble_ota.c.
  */
 #ifndef __BLE_OTA_H__
 #define __BLE_OTA_H__
