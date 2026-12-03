@@ -101,8 +101,16 @@ int main(void) {
     sample(-64, true, 2); CHECK(!pending);
     sample(-64, true, 1); CHECK(pending);
 
-    // Retreat cancels an issued challenge immediately, despite the median lag.
+    // A climb from away keeps the climb's floor: one pocket dip to -80 leaves
+    // the offer answerable.
     reset(); arm(2); sample(-90, true, 4); sample(-60, true, 4);
+    CHECK(pending); challenge(); sample(-80, true, 1); CHECK(answer() && rearms == 1);
+    // A real retreat still cancels an issued challenge at once, despite the
+    // median lag.
+    reset(); arm(2); sample(-90, true, 4); sample(-60, true, 4);
+    CHECK(pending); challenge(); sample(-86, true, 1); CHECK(!answer() && !rearms);
+    // Without a climb from away the offer keeps NEAR_DBM: -80 cancels it.
+    reset(); arm(2); sample(-60, true, 5);
     CHECK(pending); challenge(); sample(-80, true, 1); CHECK(!answer() && !rearms);
 
     // Invalid/127 RSSI, gaps and duplicate timestamps cannot create dwell.
