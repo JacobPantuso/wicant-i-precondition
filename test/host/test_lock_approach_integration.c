@@ -15,11 +15,6 @@ void standby_platform_apply(standby_state_t s, bool pm) { applied_state = s; app
 int standby_platform_reset_reason(void) { return 1; }
 
 static bool ready, radio_up = true;
-static bool direct_managed,direct_blocked;
-bool obd_handoff_managed(void){return direct_managed;}
-bool obd_handoff_blocks(void){return direct_managed&&direct_blocked;}
-void obd_handoff_note_on(void){}
-void obd_handoff_tick(void){}
 static int radio_signal = -60;
 static int64_t radio_due, body_due;
 static bool locking;
@@ -114,48 +109,10 @@ int main(void) {
     command("p1"); before = lock_requests;
     connected(); radio_signal = -95; advance(8000); disconnected(); advance(6000);
     CHECK(lock_requests == before);
-    // Direct ownership gates both paths even if the app sends a cached clear.
-    direct_managed=false; start_parked_cycle();before=lock_requests;
-    direct_managed=true;direct_blocked=true;
-    command("b0");radio_signal=-95;advance(8000);disconnected();advance(6000);
-    CHECK(lock_requests==before);
-    // A complete selected-adapter reading can clear the direct hold. The
-    // caller's gate represents VIN, freshness and lease identity validation.
-    connected();direct_blocked=false;
-    autolock_handoff_observation(false,false);advance(8000);
-    CHECK(lock_requests==before+1);
-    // Stale/cancelled/ended direct lease remains a veto after approach rearm.
-    before=lock_requests;direct_blocked=true;
-    autolock_approach_unlocked();command("b0");advance(8000);disconnected();advance(6000);
-    CHECK(lock_requests==before);
-    // Explicit relinquish erases prior ON/OFF authorization: OFF alone fails.
-    direct_managed=false;autolock_handoff_invalidate();command("p0");command("b0");
-    connected();advance(8000);disconnected();advance(6000);CHECK(lock_requests==before);
-    // A fresh direct ON overrides an earlier clear even with weak signal.
-    command("p1");command("p0");direct_managed=true;direct_blocked=false;
-    autolock_handoff_observation(true,true);connected();advance(8000);disconnected();advance(6000);
-    CHECK(lock_requests==before);
-
-    // Field failure 2026-11-16 21:00: the lease failed, the app took its
-    // adapter back and sent fresh off/clear readings. While WiCAN still owned
-    // safety those were swallowed and walk-away never fired. Once ownership
-    // returns, the hold latched at the failure still blocks until a reading
-    // sent after it, which then lets the signal walk-away lock.
-    direct_managed = false; direct_blocked = false; vbat = 12.6f;
-    start_parked_cycle(); radio_signal = -60; advance(1000);
-    direct_managed = true; direct_blocked = true;            // lease running
-    command("b1");                                            // hold latched at finish
-    direct_managed = false;                                   // lease failed: released
-    before = lock_requests; radio_signal = -95; advance(8000);
-    CHECK(lock_requests == before);                           // latched hold still blocks
-    command("b0"); advance(8000);                             // the app's fresh clear
-    CHECK(lock_requests == before + 1);
-
     // Hold lapse. A hold sent while connected survives the 5 s disconnect
     // check, then lapses 10 s after the link drops and the lock fires
     // (2026-11-16 16:28: the phone walked off before its clear arrived;
     // 30 s outlived the walk-off, 2026-11-21 09:19).
-    direct_managed = false;
     start_parked_cycle(); connected(); radio_signal = -60; advance(1000);
     command("b1"); before = lock_requests;
     disconnected(); advance(6000);
@@ -179,23 +136,13 @@ int main(void) {
     // ---- Parked BLE standby -------------------------------------------------
     char xpk[112];
     #define PK(args) CHECK(standby_command(args, xpk, sizeof xpk))
-    direct_managed = false; direct_blocked = false; vbat = 12.6f;
 
     // Off by default: a walk-away lock leaves WiCAN active as before.
     start_parked_cycle(); radio_signal = -95; advance(8000);
     command(""); CHECK(strncmp(response, "XAL:0,locked,", 13) == 0);
     CHECK(standby_state() == STANDBY_ACTIVE);
 
-    // On: the drive's on edge grants one lease, the off edge doesn't add one.
-    PK("e1"); command("p1"); CHECK(autolock_can_handoff());
-    standby_note_lease_started(); CHECK(!autolock_can_handoff());
-    command("p1"); advance(80); CHECK(!autolock_can_handoff());   // same on session
-    command("p0"); start_parked_cycle(); CHECK(autolock_can_handoff()); // a new drive
-    standby_note_lease_started(); CHECK(!autolock_can_handoff());
-    // A lease that failed before touching the car gives it back; one that
-    // probed the car does not.
-    standby_note_lease_ended(false); CHECK(autolock_can_handoff());
-    standby_note_lease_started(); standby_note_lease_ended(true); CHECK(!autolock_can_handoff());
+    PK("e1"); command("p1"); command("p0"); start_parked_cycle();
 
     // WiCAN's walk-away lock enters standby; the side effects run on the tick.
     connected(); radio_signal = -60; advance(2000);
@@ -204,10 +151,10 @@ int main(void) {
     PK(""); CHECK(strncmp(xpk, "XPK:1,parked,walk-away,", 23) == 0);
     CHECK(strstr(xpk, ",12600,11600,0,0,1,1") != NULL);
 
-    // The phone reconnecting from the house: no lease, no new budget.
+    // The phone reconnecting from the house: no new budget.
     int64_t entered = fake_now;
     disconnected(); advance(1000); radio_signal = -80; connected(); advance(2000);
-    CHECK(standby_state() == STANDBY_PARKED && !autolock_can_handoff());
+    CHECK(standby_state() == STANDBY_PARKED);
     // Home idle: 2 s sampling while parked, never a slow link; a disconnect ends it.
     PK("h1"); advance(80);
     CHECK(standby_rssi_period_us(500000) == 2000000);
@@ -222,10 +169,10 @@ int main(void) {
     disconnected(); connected(); advance(80);
     fake_now = entered + 48LL * 3600 * 1000000; advance(80);
     CHECK(standby_state() == STANDBY_PROTECT && standby_protect_requested());
-    CHECK(applied_state == STANDBY_PROTECT && !autolock_can_handoff());
+    CHECK(applied_state == STANDBY_PROTECT);
     PK(""); CHECK(strncmp(xpk, "XPK:1,protect,budget,", 21) == 0);
-    // The next drive leaves protect and grants a lease.
-    command("p1"); CHECK(standby_state() == STANDBY_ACTIVE && autolock_can_handoff());
+    // The next drive leaves protect.
+    command("p1"); CHECK(standby_state() == STANDBY_ACTIVE);
     advance(80); CHECK(applied_state == STANDBY_ACTIVE);
 
     // Battery floor: 10 min under 11.6 V ends standby. 11.8 V, the resting
@@ -247,45 +194,26 @@ int main(void) {
     PK(""); CHECK(strncmp(xpk, "XPK:1,protect,no-voltage,", 25) == 0);
     vbat = 12.6f;
 
-    // An accepted approach unlock leaves standby and grants the next lease.
+    // An accepted approach unlock leaves standby.
     command("p1"); start_parked_cycle(); connected(); radio_signal = -60; advance(2000);
     radio_signal = -95; advance(8000); CHECK(standby_state() == STANDBY_PARKED);
-    standby_note_lease_started();   // the departure's lease, used
     unsigned unlocks = unlock_requests;
     disconnected(); advance(1000); radio_signal = -60; connected(); advance(400);
     CHECK(approach_command("", response, sizeof response));
     CHECK(approach_command("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", response, sizeof response));
     CHECK(unlock_requests == unlocks + 1);
-    CHECK(standby_state() == STANDBY_ACTIVE && autolock_can_handoff());
-
-    // The owner locking during the lease: the same single approach unlock,
-    // standby, and no lock burst from WiCAN when they walk away.
-    command("p1"); start_parked_cycle(); connected(); radio_signal = -60; advance(1000);
-    autolock_owner_locked();
-    CHECK(standby_state() == STANDBY_PARKED);
-    PK(""); CHECK(strncmp(xpk, "XPK:1,parked,owner,", 19) == 0);
-    before = lock_requests; radio_signal = -95; advance(8000); disconnected(); advance(6000);
-    CHECK(lock_requests == before);
-    unlocks = unlock_requests;
-    radio_signal = -60; connected(); advance(400);
-    CHECK(approach_command("", response, sizeof response));
-    CHECK(strstr(response, ",-60,aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa") != NULL);
-    CHECK(approach_command("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", response, sizeof response));
-    CHECK(unlock_requests == unlocks + 1);
-    // An owner lock while the car is on (no fresh off) is ignored.
-    command("p1"); autolock_owner_locked(); CHECK(standby_state() == STANDBY_ACTIVE);
+    CHECK(standby_state() == STANDBY_ACTIVE);
 
     // Turning standby off while parked returns to normal behaviour.
     command("p1"); start_parked_cycle(); connected(); radio_signal = -95; advance(8000);
     CHECK(standby_state() == STANDBY_PARKED);
     PK("e0"); advance(80); CHECK(standby_state() == STANDBY_ACTIVE && applied_state == STANDBY_ACTIVE);
 
-    // The owner resuming the phone's OBD adapter leaves standby, no lease.
+    // The owner resuming the phone's OBD adapter leaves standby.
     PK("e1"); command("p1"); start_parked_cycle(); connected(); radio_signal = -95; advance(8000);
-    standby_note_lease_started();
     CHECK(standby_state() == STANDBY_PARKED);
     PK("x"); advance(80);
-    CHECK(standby_state() == STANDBY_ACTIVE && applied_state == STANDBY_ACTIVE && !autolock_can_handoff());
+    CHECK(standby_state() == STANDBY_ACTIVE && applied_state == STANDBY_ACTIVE);
     PK(""); CHECK(strncmp(xpk, "XPK:1,active,resumed,", 21) == 0);
     PK("x");   // nothing to leave: still OK
 

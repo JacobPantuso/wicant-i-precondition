@@ -889,7 +889,6 @@ void app_main(void)
 	esp_log_level_set("autolock", ESP_LOG_INFO);
 	esp_log_level_set("approach", ESP_LOG_INFO);
 	esp_log_level_set("standby", ESP_LOG_INFO);
-	esp_log_level_set("obd_handoff", ESP_LOG_INFO);
 	esp_log_level_set("adc_task", ESP_LOG_INFO);
 	// esp_log_level_set("autopid_parser", ESP_LOG_ERROR);
 	// esp_log_level_set("autopid_task", ESP_LOG_ERROR);

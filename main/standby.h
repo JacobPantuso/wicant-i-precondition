@@ -9,7 +9,8 @@
 // Contract with the app (BLE only):
 //   ATXPK        query -> XPK:<en>,<state>,<reason>,<since_s>,<budget_s>,
 //                <vbat_mV>,<floor_mV>,<home>,<lease>,<pm>,<reset>
-//                state: active | parked | protect; vbat -1 = no reading
+//                state: active | parked | protect; vbat -1 = no reading;
+//                lease: always 0, kept so the fields stay in place
 //   ATXPKE1|0    standby on | off. Volatile, off at boot, like ATXAUm:
 //                the app reapplies it on every connect.
 //   ATXPKH1|0    the car is parked inside the owner's Home zone, where the
@@ -20,7 +21,7 @@
 //   ATXPKP1|0    reserved: power management is not built in (2026-11-16)
 //   ATXPKV<mV>   battery floor, 11000-12800 (volatile; default 11600)
 //   ATXPKX       leave parked standby now: the owner asked the phone to
-//                resume its OBD adapter. Grants no lease; the next drive does.
+//                resume its OBD adapter.
 //   $XPK:...     pushed on every state change while the phone is connected
 #pragma once
 
@@ -38,17 +39,10 @@ typedef enum {
 
 void standby_set_tx_queue(QueueHandle_t *queue);
 
-// Vehicle and lock lifecycle, from autolock.c / obd_handoff.c.
+// Vehicle and lock lifecycle, from autolock.c.
 void standby_note_drive(void);                 // an on session (READY or the app's ATXALP1)
-void standby_note_off(void);                   // fresh off after that session
-void standby_note_locked(const char *why);     // a departure lock: WiCAN's or the owner's
+void standby_note_locked(const char *why);     // WiCAN's departure lock
 void standby_note_unlocked(void);              // an accepted approach unlock
-
-// One OBD adapter lease per departure. A phone reconnect never grants one.
-bool standby_lease_allowed(void);
-void standby_note_lease_started(void);
-// touched_vehicle: the lease got as far as sending diagnostic requests.
-void standby_note_lease_ended(bool touched_vehicle);
 
 // Phone link, from ble.c via autolock.c.
 void standby_note_connected(void);
