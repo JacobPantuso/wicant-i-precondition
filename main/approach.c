@@ -261,7 +261,13 @@ void approach_sample(int value, bool parked_off, int64_t now) {
     bool rising = fast_candidate && window_len >= 3 && now - near_since >= FAST_DWELL_US;
     bool steady = close_since && window_len >= 3 && now - close_since >= NEAR_DWELL_US;
     if (!reconnect_close && !rising && !steady) return;
-    event_floor = close ? NEAR_DBM : rising_dbm;
+    // A walk that also climbed from really away keeps the climb's floor even
+    // when it qualified at NEAR_DBM: holding it to -65 voided the offer on the
+    // usual pocket dip right after the event (-64 then -74 in 0.5 s, #43 and
+    // #46 on 2026-12-02, #41 on 2026-12-01), and the next event came ~4 s
+    // later at the car. House jitter never climbs from FAR_DBM, so anything
+    // that didn't climb from away still keeps NEAR_DBM.
+    event_floor = climbing ? rising_dbm : NEAR_DBM;
     away_hint_until = 0; // one event per hint
     ESP_LOGI("approach", "qualified %s at %d dBm after %lld ms; floor %d, peak %d, %lld ms since connect",
              reconnect_close ? "reconnect" : rising ? "rising" : "steady",
