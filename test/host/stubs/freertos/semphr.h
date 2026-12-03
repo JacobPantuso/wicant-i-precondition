@@ -2,8 +2,13 @@
 #pragma once
 
 #include <pthread.h>
+#include <signal.h>
 #include <stdlib.h>
 #include "freertos/FreeRTOS.h"
+
+// macOS's pthread.h declares signal(), and approach.c has a static int of that
+// name. The firmware's own headers don't declare it, so rename it here only.
+#define signal fw_signal
 
 typedef void *SemaphoreHandle_t;
 
