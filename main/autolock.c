@@ -52,12 +52,6 @@
 #include "types.h"
 #include "unlockauth.h"
 
-// Weak defaults preserve host tests and builds without the optional BLE client.
-__attribute__((weak)) bool obd_handoff_blocks(void) { return false; }
-__attribute__((weak)) bool obd_handoff_managed(void) { return false; }
-__attribute__((weak)) void obd_handoff_tick(void) {}
-__attribute__((weak)) void obd_handoff_note_on(void) {}
-
 #define NVS_NAMESPACE   "autolock"
 #define NVS_ENABLED     "en"
 #define NVS_COUNT       "count"
@@ -272,7 +266,7 @@ static void end_arrival(void)
 
 static bool app_holds(void)
 {
-    return hold_until_ms != 0 || obd_handoff_blocks(); // Direct ownership requires a fresh validated read.
+    return hold_until_ms != 0;
 }
 
 void autolock_note_connected(void)
@@ -438,7 +432,6 @@ static void arm_after_drive(const char *source)
 {
     obd_off = true;   // "off is authorized", by the bus or by the phone
     parked = true;
-    standby_note_off();
     ready_seen = false;
     armed = enabled;
     armed_at_us = esp_timer_get_time();
@@ -454,7 +447,6 @@ static void arm_after_drive(const char *source)
 void autolock_tick(void)
 {
     int64_t now = esp_timer_get_time();
-    obd_handoff_tick();
 
     // Arming from READY edges. If 0x038 never reaches this bus the flag
     // never moves; say so once rather than on every tick.
@@ -613,61 +605,7 @@ void autolock_tick(void)
     standby_tick();
 }
 
-static bool autolock_apply_command(const char *,char *,size_t);
-
-void autolock_handoff_invalidate(void)
-{
-    armed=false;obd_off=false;parked=false;ready_seen=false;
-    grace_until_us=0;relock_at_us=0;relock_in_flight=false;end_arrival();
-    hold_until_ms=1;hold_until_us=0;verify_until_us=0;
-    bodycmd_cancel_local_lock();reset_signal();approach_reset_session();
-}
-
-bool autolock_can_handoff(void)
-{
-    return enabled && (ready_seen || (parked && obd_off)) && standby_lease_allowed();
-}
-
-// The owner locked the car (fob, handle or app) while WiCAN held the OBD
-// lease: the lease saw a door open after the drive, then every door locked
-// with the car off and nobody belted in. Same opportunity as WiCAN's own
-// walk-away lock: one approach unlock, then standby. No lock burst follows.
-void autolock_owner_locked(void)
-{
-    if (!parked || !obd_off || car_in_ready_fresh() || verify_until_us != 0) return;
-    armed = false;
-    hold_until_us = 0;
-    grace_until_us = 0;
-    relock_at_us = 0;
-    end_arrival();
-    bodycmd_cancel_local_lock();
-    reset_signal();
-    approach_departed();
-    standby_note_locked("owner");
-    ESP_LOGI(TAG, "owner locked the car; walk-away lock stands down");
-}
-
-void autolock_handoff_observation(bool on, bool blocked)
-{
-    // Called only for the selected adapter's complete, VIN-validated response.
-    char response[48];
-    autolock_apply_command(on ? "p1" : "p0", response, sizeof(response));
-    autolock_apply_command(blocked ? "b1" : "b0", response, sizeof(response));
-}
-
 bool autolock_command(const char *args, char *response, size_t response_len)
-{
-    // Once direct ownership begins, app OFF/clear cannot override a missing,
-    // stale or blocked direct observation. Fresh app ON remains a veto.
-    if (!strcmp(args, "p1")) obd_handoff_note_on();
-    if (obd_handoff_managed() && (!strcmp(args,"p0") || !strcmp(args,"b0"))) {
-        snprintf(response,response_len,"OK");
-        return true;
-    }
-    return autolock_apply_command(args,response,response_len);
-}
-
-static bool autolock_apply_command(const char *args, char *response, size_t response_len)
 {
     if (args[0] == 0) {
         report(response, response_len);

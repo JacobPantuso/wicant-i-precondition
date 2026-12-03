@@ -26,7 +26,7 @@ FW_FILES := utf8_utf16_converter.c utf8_utf16_converter.h hsm.c hsm.h beep.c bee
 	precondition.c precondition.h persistent_settings.c persistent_settings.h \
 	slcan.c slcan.h sniff.c sniff.h clusternav.c clusternav.h bodycmd.c bodycmd.h \
 	approach.c approach.h autolock.c autolock.h unlockauth.h types.h \
-	obd_handoff_decode.c obd_handoff_decode.h standby.c standby.h
+	standby.c standby.h
 # firmware sources linked into every test binary (tests that #include a
 # source instead, for introspection, don't list it here)
 LINK_SRCS := build/src/hsm.c
@@ -64,9 +64,6 @@ build/src:
 
 build/test_beep_single_bus: test_beep.c $(FW_COPIES) $(HEADERS) | build/src
 	$(CC) $(CFLAGS) $(CPPFLAGS) -DCAN_BUS_COUNT=1 -o $@ $<
-
-build/test_obd_handoff_transport: test_obd_handoff_transport.c $(MAIN)/obd_handoff.c $(MAIN)/obd_handoff.h $(FW_COPIES) $(HEADERS) | build/src
-	$(CC) $(CFLAGS) $(CPPFLAGS) -o $@ $< build/src/obd_handoff_decode.c $(LINK_SRCS)
 
 build/test_lock_approach_integration: test_lock_approach_integration.c $(FW_COPIES) $(HEADERS) | build/src
 	$(CC) $(CFLAGS) $(CPPFLAGS) -o $@ $< build/src/approach.c build/src/autolock.c build/src/standby.c $(LINK_SRCS)

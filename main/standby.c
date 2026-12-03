@@ -2,8 +2,7 @@
 //
 // Lifecycle:
 //   ACTIVE  - driving, or parked without a departure lock. Normal behaviour.
-//   PARKED  - a departure lock happened (WiCAN's walk-away lock, or the owner
-//             locking while WiCAN held the OBD lease). The OBD lease is over,
+//   PARKED  - a departure lock happened (WiCAN's walk-away lock).
 //             BLE stays up for the approach unlock, Wi-Fi and the power LED
 //             are off, power management is on, and the voltage sleep timer
 //             is held off. Ends on a new drive or an accepted approach unlock.
@@ -13,11 +12,6 @@
 // The 48 h budget starts at PARKED entry and nothing but a drive or an
 // accepted unlock starts it again: a phone reconnecting from the house,
 // another lock event or link churn never extends it.
-//
-// OBD leases: one per departure. A drive's on edge or an accepted approach
-// unlock grants one; starting a lease uses it. A lease that failed before
-// sending any diagnostic request gives it back (at most 3 times), because it
-// never touched the car. A phone reconnect never grants one.
 //
 // The battery reading counts as low when missing or stale: an ADC that stops
 // reporting must not keep BLE up on a flat battery.
@@ -38,7 +32,6 @@
 #define FLOOR_MV_MIN      11000
 #define FLOOR_MV_MAX      12800
 #define HOME_RSSI_US      (2LL * 1000 * 1000)
-#define LEASE_REFUNDS     3
 
 static const char *TAG = "standby";
 
@@ -48,9 +41,6 @@ static standby_state_t applied = STANDBY_ACTIVE;
 static bool applied_pm = true;
 static int64_t entered_at;
 static const char *volatile reason = "boot";
-static volatile bool driving;
-static volatile bool lease_token;
-static volatile unsigned lease_refunds;
 static volatile bool home_idle;
 static volatile bool connected;
 static volatile int vbat_mv = -1;
@@ -90,26 +80,13 @@ static void go(standby_state_t next, const char *why)
 
 void standby_note_drive(void)
 {
-    // The on edge, not every READY tick: a lease started while READY is
-    // still fresh must not get its token back.
-    if (!driving) {
-        driving = true;
-        lease_token = true;
-        lease_refunds = 0;
-    }
     if (state != STANDBY_ACTIVE) {
         go(STANDBY_ACTIVE, "drive");
     }
 }
 
-void standby_note_off(void)
-{
-    driving = false;
-}
-
 void standby_note_locked(const char *why)
 {
-    driving = false;
     // A second lock event while parked keeps the original budget.
     if (enabled && state == STANDBY_ACTIVE) {
         go(STANDBY_PARKED, why);
@@ -118,30 +95,8 @@ void standby_note_locked(const char *why)
 
 void standby_note_unlocked(void)
 {
-    // The owner is back at the car: the next walk-away is a new departure.
-    driving = false;
-    lease_token = true;
-    lease_refunds = 0;
     if (state != STANDBY_ACTIVE) {
         go(STANDBY_ACTIVE, "unlocked");
-    }
-}
-
-bool standby_lease_allowed(void)
-{
-    return lease_token && state != STANDBY_PROTECT;
-}
-
-void standby_note_lease_started(void)
-{
-    lease_token = false;
-}
-
-void standby_note_lease_ended(bool touched_vehicle)
-{
-    if (!touched_vehicle && state == STANDBY_ACTIVE && lease_refunds < LEASE_REFUNDS) {
-        lease_refunds++;
-        lease_token = true;
     }
 }
 
@@ -194,7 +149,7 @@ static void report(char *response, size_t len)
     snprintf(response, len, "XPK:%u,%s,%s,%ld,%ld,%d,%d,%u,%u,%u,%d",
              enabled ? 1 : 0, state_name(state), reason, since, budget,
              vbat_mv, floor_mv, home_idle ? 1 : 0,
-             standby_lease_allowed() ? 1 : 0, pm_allowed ? 1 : 0,
+             0 /* was the OBD lease; keeps later fields in place */, pm_allowed ? 1 : 0,
              standby_platform_reset_reason());
 }
 

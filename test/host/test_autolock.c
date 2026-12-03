@@ -12,13 +12,11 @@ static bool reconnect_permitted;
 bool approach_connected(void) { return reconnect_permitted; }
 void approach_sample(int s, bool p, int64_t n) {}
 void approach_set_sample_period(int64_t us) {}
-// Standby has its own suite (test_standby.c); here it always allows a lease.
+// Standby is covered by test_lock_approach_integration.c.
 void standby_set_tx_queue(QueueHandle_t *q) {}
 void standby_note_drive(void) {}
-void standby_note_off(void) {}
 void standby_note_locked(const char *why) {}
 void standby_note_unlocked(void) {}
-bool standby_lease_allowed(void) { return true; }
 void standby_note_connected(void) {}
 void standby_note_disconnected(void) {}
 void standby_tick(void) {}

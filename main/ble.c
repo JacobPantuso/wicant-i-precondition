@@ -52,7 +52,6 @@
 #include "dev_status.h"
 #include "hw_config.h"
 #include "autolock.h"
-#include "obd_handoff.h"
 #include "ble_ota.h"
 
 /* Attributes State Machine */
@@ -405,7 +404,6 @@ static void gap_event_handler(esp_gap_ble_cb_event_t event, esp_ble_gap_cb_param
 {
     ESP_LOGV(GATTS_TABLE_TAG, "GAP_EVT, event %d\n", event);
 
-    obd_handoff_gap(event, param);
     switch (event) {
     case ESP_GAP_BLE_READ_RSSI_COMPLETE_EVT:
         if (is_connected && memcmp(param->read_rssi_cmpl.remote_addr,s_remote_bda,6)==0 && param->read_rssi_cmpl.status == ESP_BT_STATUS_SUCCESS) {
@@ -1004,7 +1002,6 @@ void ble_init(QueueHandle_t *xTXp_Queue, QueueHandle_t *xRXp_Queue, uint8_t conn
 		ESP_LOGE(GATTS_TABLE_TAG, "gap register error, error code = %x", ret);
 		return;
 	}
-	obd_handoff_init();
 	ret = esp_ble_gatts_app_register(ESP_HEART_RATE_APP_ID);
 	if (ret){
 		ESP_LOGE(GATTS_TABLE_TAG, "gatts app register error, error code = %x", ret);
@@ -1070,7 +1067,6 @@ void ble_init(QueueHandle_t *xTXp_Queue, QueueHandle_t *xRXp_Queue, uint8_t conn
 
 void ble_disable(void)
 {
-    if (!obd_handoff_shutdown()) return;
 	if(adv_retry_timer != NULL)
 	{
 		esp_timer_stop(adv_retry_timer);
