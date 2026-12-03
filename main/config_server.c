@@ -1585,8 +1585,10 @@ static esp_err_t upload_post_handler(httpd_req_t *req)
 
     ESP_LOGI(TAG, "Receiving file : %s...", filename);
 
-    /* Retrieve the pointer to scratch buffer for temporary storage */
-    char *buf = ((struct file_server_data *)req->user_ctx)->scratch;
+    /* Scratch buffer for the multipart body; httpd_req_recv() writes up to
+     * SCRATCH_BUFSIZE bytes into it. */
+    char *scratch = ((struct file_server_data *)req->user_ctx)->scratch;
+    char *buf = scratch;
     int received = 0;
 
     /* Content length of the request gives
@@ -1636,7 +1638,12 @@ static esp_err_t upload_post_handler(httpd_req_t *req)
     while (remaining > 0)
     {
 //        ESP_LOGI(TAG, "Remaining size : %d", remaining);
-        /* Receive the file part by part into a buffer */
+        /* Receive each chunk at the start of scratch. The multipart header
+         * skip below moves buf past the header for the first chunk only;
+         * reusing that offset for the next recv would write SCRATCH_BUFSIZE
+         * bytes starting inside scratch and run past its end by the header
+         * length. */
+        buf = scratch;
         if ((received = httpd_req_recv(req, buf, MIN(remaining, SCRATCH_BUFSIZE))) <= 0)
         {
             if (received == HTTPD_SOCK_ERR_TIMEOUT)
@@ -1701,6 +1708,10 @@ static esp_err_t upload_post_handler(httpd_req_t *req)
     /* Close file upon upload completion */
     ESP_LOGI(TAG, "File reception complete: %lu", total_size);
 
+    /* Read the trailer at the start of scratch as well: buf may still be
+     * offset past the multipart header, and a 4 KB recv there would overrun
+     * scratch the same way the loop would. */
+    buf = scratch;
     if ((received = httpd_req_recv(req, buf, SCRATCH_BUFSIZE)) <= 0)
     {
         ESP_LOGE(TAG, "File reception failed!");
@@ -1829,8 +1840,10 @@ static esp_err_t upload_car_data_handler(httpd_req_t *req)
 
     ESP_LOGI(TAG, "Receiving file : %s...", filename);
 
-    /* Retrieve the pointer to scratch buffer for temporary storage */
-    char *buf = ((struct file_server_data *)req->user_ctx)->scratch;
+    /* Scratch buffer for the multipart body; httpd_req_recv() writes up to
+     * SCRATCH_BUFSIZE bytes into it. */
+    char *scratch = ((struct file_server_data *)req->user_ctx)->scratch;
+    char *buf = scratch;
     int received = 0;
 
     /* Content length of the request gives
@@ -1853,7 +1866,12 @@ static esp_err_t upload_car_data_handler(httpd_req_t *req)
     while (remaining > 0)
     {
 //        ESP_LOGI(TAG, "Remaining size : %d", remaining);
-        /* Receive the file part by part into a buffer */
+        /* Receive each chunk at the start of scratch. The multipart header
+         * skip below moves buf past the header for the first chunk only;
+         * reusing that offset for the next recv would write SCRATCH_BUFSIZE
+         * bytes starting inside scratch and run past its end by the header
+         * length. */
+        buf = scratch;
         if ((received = httpd_req_recv(req, buf, MIN(remaining, SCRATCH_BUFSIZE))) <= 0)
         {
             if (received == HTTPD_SOCK_ERR_TIMEOUT)
