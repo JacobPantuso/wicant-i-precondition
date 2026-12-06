@@ -7,6 +7,11 @@
 
 // Experimental branch only. No standing unlock permission is stored.
 void approach_set_tx_queue(QueueHandle_t *queue);
+// Restore mode and departure from NVS. Call once at boot. True when a
+// departure was restored: the car was parked and off when it was saved.
+bool approach_init(void);
+// The link carried a write: it was encrypted, so the phone is really back.
+void approach_link_used(void);
 void approach_departed(void);
 // A "not started" relock: like a departure, but no event until the phone has
 // really been away or the link dropped.

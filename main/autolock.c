@@ -184,6 +184,13 @@ static void persist(void)
 
 void autolock_init(void)
 {
+    // A departure restored after a reboot (waking from car-off sleep is an
+    // esp_restart) means the car was parked and off: keep reading the phone's
+    // signal so its return is seen. Any READY clears this, as after a drive.
+    if (approach_init()) {
+        parked = true;
+        obd_off = true;
+    }
     nvs_handle_t handle;
     if (nvs_open(NVS_NAMESPACE, NVS_READONLY, &handle) != ESP_OK) {
         return;   // nothing stored yet: defaults stand

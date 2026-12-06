@@ -10,6 +10,7 @@
 #include "types.h"
 #include "autolock.h"
 #include "esp_log.h"
+#include "nvs.h"
 
 #define NEAR_DBM (-65)
 #define NEAR_DWELL_US 2000000LL
@@ -54,7 +55,17 @@
 #define HINT_LIFE_US (5LL * 60 * 1000000)
 #define SAMPLE_LIFE_US 1500000LL
 #define DEFAULT_PERIOD_US 500000LL
-static unsigned mode; // 0 off, 1 detect, 2 unlock. Volatile, reset at boot.
+// A link down this long after a departure means the owner really left, even
+// though no RSSI was read while it was down. Reconnecting cleared the far
+// floor, so a late reconnect at the door had only the -65 dBm rules, and a
+// phone held still at -75..-65 never qualified (2026-12-05, Walmart).
+#define AWAY_DOWN_US 30000000LL
+#define AWAY_FLOOR_DBM (-90)
+// After such a reconnect, a median at the rising level held this long
+// qualifies: no climb can be seen when the walk happened with the link down.
+#define AWAY_DWELL_US 2000000LL
+#define AWAY_LIFE_US 120000000LL
+static unsigned mode; // 0 off, 1 detect, 2 unlock. Kept in NVS with departed.
 static bool departed;
 static bool pending;
 static uint32_t sequence;
@@ -87,6 +98,41 @@ static int64_t away_hint_until; // 0 = no geofence hint
 // until the phone has really been away (floor at FAR_DBM) or the link dropped.
 static bool need_away;
 static unsigned events_this_departure;
+static bool link_used;          // the link carried a write, so it was encrypted
+static int64_t down_since;      // when the last used link dropped; 0 = unknown
+static bool down_since_boot;    // a departure restored from NVS: away at boot
+static int64_t away_until;      // the away-dwell rule applies until then
+static bool floor_seeded;       // floor_signal is AWAY_FLOOR_DBM, not a reading
+static const char *last_reason = "-";
+
+// mode, departed and need_away survive a reboot (waking from car-off sleep is
+// an esp_restart): after one, the app's mode re-sync used to clear the
+// departure and approach stayed off until the next lock.
+#define NVS_NAMESPACE "approach"
+#define NVS_STATE "state"
+static uint8_t stored_state = 0xff;
+static void save_state(void) {
+    uint8_t state = (uint8_t)(mode & 3) | (departed ? 4 : 0) | (need_away ? 8 : 0);
+    if (state == stored_state) return;
+    nvs_handle_t handle;
+    if (nvs_open(NVS_NAMESPACE, NVS_READWRITE, &handle) != ESP_OK) return;
+    if (nvs_set_u8(handle, NVS_STATE, state) == ESP_OK && nvs_commit(handle) == ESP_OK)
+        stored_state = state;
+    nvs_close(handle);
+}
+bool approach_init(void) {
+    nvs_handle_t handle;
+    uint8_t state;
+    if (nvs_open(NVS_NAMESPACE, NVS_READONLY, &handle) != ESP_OK) return false;
+    if (nvs_get_u8(handle, NVS_STATE, &state) == ESP_OK && (state & 3) <= 2) {
+        stored_state = state;
+        mode = state & 3; departed = state & 4; need_away = state & 8;
+        down_since_boot = departed;
+        ESP_LOGI("approach", "restored mode %u%s", mode, departed ? ", departed" : "");
+    }
+    nvs_close(handle);
+    return departed;
+}
 
 static void reset_detection(void) {
     near_since = 0; close_since = 0; sample_at = 0; window_len = 0; history_len = 0;
@@ -96,7 +142,7 @@ static void reset_detection(void) {
 
 // The away level is kept across sample gaps: a slow or interrupted sampling
 // run must not forget that the phone started far away.
-static void reset_floor(void) { floor_valid = false; }
+static void reset_floor(void) { floor_valid = false; floor_seeded = false; }
 
 // Readings further apart than this are a gap, not one continuous approach.
 static int64_t sample_life_us(void) {
@@ -153,11 +199,11 @@ static void remember_signal(int value, int64_t now) {
 void approach_set_tx_queue(QueueHandle_t *queue) { tx = queue; }
 void approach_departed(void) {
     departed = true; pending = false; need_away = false; events_this_departure = 0;
-    reset_detection(); reset_floor();
+    away_until = 0; reset_detection(); reset_floor(); save_state();
 }
 void approach_relocked(void) {
     departed = true; pending = false; need_away = true; events_this_departure = 0;
-    reset_detection(); reset_floor();
+    away_until = 0; reset_detection(); reset_floor(); save_state();
 }
 
 // The pending offer lapsed without an answer: watch for the next approach,
@@ -168,23 +214,40 @@ static void lapse_pending(const char *why) {
         departed = true;
         near_since = 0; close_since = 0; fast_candidate = false;
         ESP_LOGI("approach", "offer lapsed (%s); watching for another approach", why);
+        save_state();
     }
 }
 void approach_reset_session(void) {
     departed = false; pending = false; power_ok = false; need_away = false;
-    away_hint_until = 0; reset_detection(); reset_floor();
+    away_hint_until = 0; away_until = 0; down_since_boot = false;
+    reset_detection(); reset_floor(); save_state();
 }
+void approach_link_used(void) { link_used = true; }
 bool approach_connected(void) {
     pending = false; power_ok = false; need_away = false; // the link dropped: they left
     reset_detection(); reset_floor();
-    if (!departed || mode == 0) return false;
     connected_at = esp_timer_get_time();
+    bool long_down = down_since_boot
+        || (down_since && connected_at - down_since >= AWAY_DOWN_US);
+    away_until = 0;
+    if (!departed || mode == 0) return false;
     reconnect_until = connected_at + RECONNECT_LIFE_US;
-    ESP_LOGI("approach", "phone back after a departure; watching for the return");
+    if (long_down) {
+        // The walk back happened with the link down: start from away.
+        floor_signal = AWAY_FLOOR_DBM; floor_valid = true; floor_seeded = true;
+        away_until = connected_at + AWAY_LIFE_US;
+    }
+    ESP_LOGI("approach", "phone back after a departure%s; watching for the return",
+             long_down ? " and a long link drop" : "");
     return true;
 }
 void approach_disconnected(void) {
-    pending = false; power_ok = false; reset_detection();
+    pending = false; power_ok = false; away_until = 0; reset_detection();
+    // A link that never carried a write (an iOS connect that failed
+    // encryption) keeps the earlier drop time: it must not restart the clock.
+    if (link_used || !down_since) down_since = esp_timer_get_time();
+    if (link_used) down_since_boot = false;
+    link_used = false;
 }
 static void push_event(void) {
     if (!tx || !*tx) return;
@@ -206,10 +269,19 @@ void approach_sample(int value, bool parked_off, int64_t now) {
     sample_at = now; raw_signal = value; power_ok = parked_off;
     signal = median_sample(value);
     if (!parked_off) {
-        pending = false; departed = false; reset_detection(); reset_floor();
+        pending = false; departed = false; away_until = 0; down_since_boot = false;
+        reset_detection(); reset_floor(); save_state();
         return;
     }
-    if (!floor_valid || signal < floor_signal) { floor_signal = signal; floor_valid = true; }
+    // The seeded floor stands for the drop, not for a reading: once its rule
+    // lapses it must not let house jitter count as a climb from away.
+    if (away_until && now > away_until) {
+        away_until = 0;
+        if (floor_seeded) reset_floor();
+    }
+    if (!floor_valid || signal < floor_signal) {
+        floor_signal = signal; floor_valid = true; floor_seeded = false;
+    }
     if (need_away && floor_signal <= FAR_DBM) need_away = false;
     bool hinted = away_hint_until && now <= away_hint_until;
     int rising_dbm = hinted ? HINT_RISING_DBM : RISING_DBM;
@@ -260,7 +332,9 @@ void approach_sample(int value, bool parked_off, int64_t now) {
         && now - near_since >= RECONNECT_CONFIRM_US;
     bool rising = fast_candidate && window_len >= 3 && now - near_since >= FAST_DWELL_US;
     bool steady = close_since && window_len >= 3 && now - close_since >= NEAR_DWELL_US;
-    if (!reconnect_close && !rising && !steady) return;
+    bool away_dwell = away_until && now <= away_until && climbing && window_len >= 3
+        && now - near_since >= AWAY_DWELL_US;
+    if (!reconnect_close && !rising && !steady && !away_dwell) return;
     // A walk that also climbed from really away keeps the climb's floor even
     // when it qualified at NEAR_DBM: holding it to -65 voided the offer on the
     // usual pocket dip right after the event (-64 then -74 in 0.5 s, #43 and
@@ -269,11 +343,13 @@ void approach_sample(int value, bool parked_off, int64_t now) {
     // that didn't climb from away still keeps NEAR_DBM.
     event_floor = climbing ? rising_dbm : NEAR_DBM;
     away_hint_until = 0; // one event per hint
+    away_until = 0; down_since_boot = false;
+    last_reason = reconnect_close ? "reconnect" : rising ? "rising" : steady ? "steady" : "away";
     ESP_LOGI("approach", "qualified %s at %d dBm after %lld ms; floor %d, peak %d, %lld ms since connect",
-             reconnect_close ? "reconnect" : rising ? "rising" : "steady",
-             signal, (long long)((now - near_since) / 1000), floor_signal, candidate_peak,
+             last_reason, signal, (long long)((now - near_since) / 1000), floor_signal, candidate_peak,
              connected_at ? (long long)((now - connected_at) / 1000) : -1LL);
     departed = false; // One live event at a time, even in detection-only mode.
+    save_state();
     events_this_departure++;
     pending = mode == 2;
     event_at = now;
@@ -312,8 +388,18 @@ bool approach_command(const char *args, char *response, size_t length) {
     }
     if (args[0] == 'm' && args[1] >= '0' && args[1] <= '2' && args[2] == 0) {
         unsigned wanted = (unsigned)(args[1] - '0');
-        if (wanted != mode) { approach_reset_session(); mode = wanted; }
+        // Only a real change ends the session; the app's re-sync on every
+        // connect sends the mode it already has.
+        if (wanted != mode) { approach_reset_session(); mode = wanted; save_state(); }
         snprintf(response, length, "OK");
+        return true;
+    }
+    if (args[0] == 'd' && args[1] == 0) {
+        int64_t now = esp_timer_get_time();
+        snprintf(response, length, "XAUD:m%u,dep%d,away%d,fl%d,ev%u,hint%d,ad%d,%s",
+                 mode, departed, need_away, floor_valid ? floor_signal : 0,
+                 events_this_departure, away_hint_until && now <= away_hint_until,
+                 away_until && now <= away_until, last_reason);
         return true;
     }
     uint8_t mac[UNLOCKAUTH_MAC_LEN];

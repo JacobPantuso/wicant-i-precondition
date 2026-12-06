@@ -52,6 +52,7 @@
 #include "dev_status.h"
 #include "hw_config.h"
 #include "autolock.h"
+#include "approach.h"
 #include "ble_ota.h"
 
 /* Attributes State Machine */
@@ -589,6 +590,7 @@ static void gatts_profile_event_handler(esp_gatts_cb_event_t event,
 				memcpy(rx_buffer.ucElement, param->write.value, len);
 				rx_buffer.dev_channel = DEV_BLE;
 				rx_buffer.usLen = len;
+				approach_link_used();
 				xQueueSend(*xBle_RX_Queue, ( void * ) &rx_buffer, portMAX_DELAY );
             }
             else if(profile_handle_table[IDX_CHAR_VAL_C] == param->write.handle)
