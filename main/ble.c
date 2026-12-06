@@ -523,6 +523,18 @@ static void gap_event_handler(esp_gap_ble_cb_event_t event, esp_ble_gap_cb_param
     }
 }
 
+// Queued behind any writes from the old link and ahead of the new link's
+// first, so the ELM327 parser drops a half-received command in order.
+static void ble_queue_link_change(void)
+{
+	xdev_buffer marker = { .usLen = 0, .dev_channel = DEV_BLE_LINK };
+	if (xBle_RX_Queue == NULL || *xBle_RX_Queue == NULL
+	    || xQueueSend(*xBle_RX_Queue, &marker, 0) != pdTRUE)
+	{
+		ESP_LOGW(GATTS_TABLE_TAG, "RX queue full: link change not queued");
+	}
+}
+
 static void gatts_profile_event_handler(esp_gatts_cb_event_t event,
                                         esp_gatt_if_t gatts_if, esp_ble_gatts_cb_param_t *param)
 {
@@ -629,6 +641,7 @@ static void gatts_profile_event_handler(esp_gatts_cb_event_t event,
     	    is_connected = true;
             autolock_note_connected();
     	    xEventGroupSetBits(s_ble_event_group, BLE_CONNECTED_BIT);
+    	    ble_queue_link_change();
     	    gpio_set_level(conn_led, LED_ON);
             // No esp_ble_set_encryption() here. It started an SMP procedure on
             // every connect, and Bluedroid deletes the stored bond whenever one
@@ -646,6 +659,7 @@ static void gatts_profile_event_handler(esp_gatts_cb_event_t event,
             is_connected = false;
             gpio_set_level(conn_led, LED_OFF);
             autolock_note_disconnected();
+            ble_queue_link_change();
             ble_ota_cancel();
             // Nothing cleared this bit, so after the first link every
             // ble_connected() caller (sniffer, cluster nav, the precondition
