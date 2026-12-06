@@ -29,7 +29,11 @@ typedef enum
 	DEV_WIFI = 0,
 	DEV_WIFI_WS,
 	DEV_BLE,
-	DEV_UART
+	DEV_UART,
+	// No data: the BLE link came up or went down. Queued in order with the
+	// writes, so the ELM327 parser drops a command left half-received by the
+	// old link before the next link's first write.
+	DEV_BLE_LINK
 }dev_channel_t;
 
 

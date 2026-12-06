@@ -1579,13 +1579,23 @@ void elm327_unlock(void)
 	xSemaphoreGive(elm327_mutex);
 }
 
+// Because the cmd_buffer and cmd_len are static they keep their value
+// across multiple calls. So if a buf is an incomplete command the next
+// call will keep add to the cmd_buffer until the ending CR is found.
+static uint8_t cmd_len = 0;
+
+// A BLE link that dropped halfway through a split command (ATXUKV, ATXAU<mac>)
+// left its first part here, and the next link's first command was appended to
+// it and answered "?" (2026-12-05).
+void elm327_reset_input(void)
+{
+	if (cmd_len) ESP_LOGI(TAG, "link changed: dropped %u bytes of a partial command", cmd_len);
+	cmd_len = 0;
+}
+
 int8_t elm327_process_cmd(uint8_t *buf, uint8_t len, twai_message_t *frame, QueueHandle_t *q)
 {
-	// Because the cmd_buffer and cmd_len are static they keep their value
-	// across multiple calls. So if a buf is an incomplete command the next
-	// call will keep add to the cmd_buffer until the ending CR is found.
 	static char cmd_buffer[256];
-	static uint8_t cmd_len = 0;
 	static char cmd_response[128];
 	uint8_t cmd_found_flag = 0;
 

@@ -185,6 +185,12 @@ static void can_tx_task(void *pvParameters)
 		memset(ucTCP_RX_Buffer.ucElement,0, DEV_BUFFER_LENGTH);
 		xQueueReceive(xMsg_Rx_Queue, &ucTCP_RX_Buffer, portMAX_DELAY);
 
+		if(ucTCP_RX_Buffer.dev_channel == DEV_BLE_LINK)
+		{
+			elm327_reset_input();
+			continue;
+		}
+
 		dev_status_wait_for_bits(DEV_AWAKE_BIT, portMAX_DELAY);
 
 		ESP_LOGI(TAG, "----------");
