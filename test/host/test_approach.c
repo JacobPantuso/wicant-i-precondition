@@ -29,6 +29,7 @@ static char response[80];
 static const char *mac = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 static void reset(void) {
     approach_reset_session(); approach_disconnected();
+    down_since = 0; link_used = false; down_since_boot = false; last_reason = "-";
     mode = 0; sequence = 0; unlock_count = notifications = 0;
     authenticated = true; ready = false; rearms = 0; fake_now = 1000000;
     memset(&body, 0, sizeof body);
@@ -259,6 +260,65 @@ int main(void) {
     for (int i = 0; i < 4; i++) { fake_now += 2000000; approach_sample(-60, true, fake_now); }
     CHECK(pending);
     approach_set_sample_period(500000);
+
+    // A link down 30 s or more after a departure counts as away: a phone held
+    // still at -74 after reconnecting qualifies after 2 s (2026-12-05).
+    reset(); arm(2); approach_link_used(); approach_disconnected();
+    fake_now += 31000000; CHECK(approach_connected() && away_until && floor_signal == AWAY_FLOOR_DBM);
+    sample(-74, true, 4); CHECK(!pending);
+    sample(-74, true, 1); CHECK(pending && event_floor == RISING_DBM && !strcmp(last_reason, "away"));
+    challenge(); sample(-79, true, 1); CHECK(answer() && unlock_count == 1); // a pocket dip keeps it
+    // ...but a short drop keeps the -65 rules: -74 never qualifies.
+    reset(); arm(2); approach_link_used(); approach_disconnected();
+    fake_now += 10000000; CHECK(approach_connected() && !away_until);
+    sample(-74, true, 20); CHECK(!pending && !notifications);
+    // Weaker than -75 never qualifies, however long the drop.
+    reset(); arm(2); approach_link_used(); approach_disconnected();
+    fake_now += 60000000; CHECK(approach_connected());
+    sample(-77, true, 20); CHECK(!pending);
+    // The rule lasts two minutes after the reconnect.
+    reset(); arm(2); approach_link_used(); approach_disconnected();
+    fake_now += 60000000; CHECK(approach_connected());
+    sample(-80, true, 242); sample(-74, true, 10); CHECK(!pending);
+    // No departure, no rule.
+    reset(); mode = 2; approach_link_used(); approach_disconnected();
+    fake_now += 60000000; CHECK(!approach_connected() && !away_until);
+    // A connect that never carried a write (failed encryption) does not
+    // restart the clock: 20 s + 15 s counts as 35 s down.
+    reset(); arm(2); approach_link_used(); approach_disconnected();
+    fake_now += 20000000; approach_connected(); approach_disconnected();
+    fake_now += 15000000; CHECK(approach_connected() && away_until);
+    // A used link does restart it.
+    reset(); arm(2); approach_link_used(); approach_disconnected();
+    fake_now += 20000000; approach_connected(); approach_link_used(); approach_disconnected();
+    fake_now += 15000000; CHECK(approach_connected() && !away_until);
+
+    // Mode and departure survive a reboot, and the boot counts as away.
+    reset(); arm(2); CHECK(fake_nvs_exists && fake_nvs_value == (2 | 4));
+    mode = 0; departed = false; stored_state = 0xff;
+    CHECK(approach_init() && mode == 2 && departed && down_since_boot);
+    CHECK(approach_command("m2", response, sizeof response) && departed); // the app's re-sync
+    CHECK(approach_connected() && away_until);
+    sample(-74, true, 5); CHECK(pending);
+    CHECK(fake_nvs_value == 2); // the event ended the departure, also in NVS
+    // A real mode change still ends the session.
+    reset(); arm(2); CHECK(approach_command("m1", response, sizeof response) && !departed && mode == 1);
+    CHECK(fake_nvs_value == 1);
+    // A relock keeps need_away across the reboot.
+    reset(); arm(2); approach_relocked(); CHECK(fake_nvs_value == (2 | 4 | 8));
+    mode = 0; departed = need_away = false; stored_state = 0xff;
+    CHECK(approach_init() && need_away);
+    // Nothing stored: defaults, no departure.
+    reset(); fake_nvs_exists = false; mode = 0; departed = false;
+    CHECK(!approach_init() && mode == 0);
+    // Driving clears the stored departure.
+    reset(); arm(2); sample(-60, false, 1); CHECK(fake_nvs_value == 2);
+
+    // The debug line.
+    reset(); arm(2); approach_link_used(); approach_disconnected();
+    fake_now += 31000000; approach_connected();
+    CHECK(approach_command("d", response, sizeof response));
+    CHECK(!strcmp(response, "XAUD:m2,dep1,away0,fl-90,ev0,hint0,ad1,-"));
 
     return test_report("approach");
 }

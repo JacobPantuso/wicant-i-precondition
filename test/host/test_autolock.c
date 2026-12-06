@@ -12,6 +12,8 @@ static bool reconnect_permitted;
 bool approach_connected(void) { return reconnect_permitted; }
 void approach_sample(int s, bool p, int64_t n) {}
 void approach_set_sample_period(int64_t us) {}
+static bool restored_departure;
+bool approach_init(void) { return restored_departure; }
 // Standby is covered by test_lock_approach_integration.c.
 void standby_set_tx_queue(QueueHandle_t *q) {}
 void standby_note_drive(void) {}
@@ -48,6 +50,13 @@ static void reset(void) {
 static void samples(int n, int rssi) { for (int i = 0; i < n; i++) { fake_now += 500000; sample(rssi, fake_now); } }
 static void off_after_drive(void) { command("p1"); command("p0"); CHECK(armed); }
 int main(void) {
+    // A departure restored from NVS after a reboot keeps the car parked and
+    // off, so the phone's signal is still read for its return; READY clears it.
+    reset(); restored_departure = true; autolock_init(); restored_departure = false;
+    CHECK(parked && obd_off && !armed);
+    fake_ready = fake_frame_ready = true; autolock_tick(); CHECK(!parked);
+    fake_ready = fake_frame_ready = false;
+    reset(); autolock_init(); CHECK(!parked);
     reset(); command("p0"); CHECK(!armed);
     fake_ready = fake_frame_ready = true; autolock_tick(); CHECK(!armed);
     fake_ready = false; fake_now += 4000000; autolock_tick();
