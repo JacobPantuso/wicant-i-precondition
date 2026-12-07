@@ -46,6 +46,7 @@
 #include "standby.h"
 #include "update_mode.h"
 #include "ble_ota.h"
+#include "ble.h"
 #include "unlockauth.h"
 #include "esp_app_desc.h"
 #include "esp_heap_caps.h"
@@ -1576,6 +1577,18 @@ static char* elm327_health(const char* command_str)
 	return response;
 }
 
+/*
+ * ATXTP - BLE TX power in use, in dBm: XTP:<adv>,<default>,<link>.
+ * link is -128 without a link.
+ */
+static char* elm327_tx_power(const char* command_str)
+{
+	static char response[24];
+	if (command_str[3] != 0) return NULL;
+	ble_tx_power_report(response, sizeof(response));
+	return response;
+}
+
 const xelm327_cmd_t elm327_commands[] = {
 											{"fcsd", elm327_set_fc_data},// set the flow control data
 											{"fcsh", elm327_set_fc_header},// set the flow control header
@@ -1615,6 +1628,7 @@ const xelm327_cmd_t elm327_commands[] = {
 											{"xota", elm327_update_mode},//update mode for the app (see above)
 											{"xver", elm327_version},//firmware version (see above)
 											{"xhc", elm327_health},//boot health for the app's post-update check (see above)
+											{"xtp", elm327_tx_power},//BLE TX power (see above)
 											{"xob", elm327_ble_ota},//firmware update over BLE (see above)
 
 											{NULL, NULL},
