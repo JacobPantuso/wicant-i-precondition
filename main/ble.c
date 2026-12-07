@@ -112,8 +112,8 @@ TaskHandle_t xble_handle = NULL;
 //};
 
 static esp_ble_adv_params_t heart_rate_adv_params = {
-    .adv_int_min        = 0x100,
-    .adv_int_max        = 0x100,
+    .adv_int_min        = 0xF4,   // 152.5 ms: on Apple's list for background discovery
+    .adv_int_max        = 0xF4,
     .adv_type           = ADV_TYPE_IND,
     // Public, not RPA. A resolvable private address rotates, and iOS can only
     // match a bond across rotations via the identity key -- which is regenerated
