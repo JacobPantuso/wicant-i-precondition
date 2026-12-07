@@ -21,6 +21,8 @@
 #ifndef __BLE_H__
 #define __BLE_H__
 
+#include <stddef.h>
+
 void ble_init(QueueHandle_t *xTXp_Queue, QueueHandle_t *xRXp_Queue, uint8_t connected_led, int passkey, uint8_t* uid);
 bool ble_connected(void);
 void ble_send(uint8_t* buf, uint8_t buf_len);
@@ -30,6 +32,8 @@ void ble_enable(void);
 // Asks for the connected phone's link RSSI; the answer goes to
 // autolock_note_rssi(). Does nothing when no phone is connected.
 void ble_read_rssi(void);
+// "XTP:<adv dBm>,<default dBm>,<link dBm>" (-128 = no link), for ATXTP.
+void ble_tx_power_report(char *out, size_t len);
 // Parked standby with the phone idle at Home: ask for a slow link (400-500 ms
 // interval, latency 2) or back to a responsive one. Within Apple's limits.
 void ble_set_slow_link(bool slow);

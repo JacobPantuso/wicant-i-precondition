@@ -382,6 +382,39 @@ static void __attribute__((unused)) remove_all_bonded_devices(void)
     free(dev_list);
 }
 
+// BLE TX power: the maximum, +20 dBm, on the C3 and S3 (one level table for
+// both). The default is +3 dBm. Set in code so a build dir that kept an old
+// sdkconfig still gets it. Advertising and the default are set once the
+// controller is up; a link's own power only once it exists (esp_bt.h).
+#define BLE_TX_POWER_LEVEL ESP_PWR_LVL_P20
+static uint16_t s_conn_handle;
+
+static int ble_tx_power_dbm(esp_power_level_t level)
+{
+	static const int8_t dbm[] = { -24, -21, -18, -15, -12, -9, -6, -3, 0, 3, 6, 9, 12, 15, 18, 20 };
+	return (level >= 0 && level < (int)sizeof(dbm)) ? dbm[level] : -128;
+}
+
+static void ble_set_tx_power(void)
+{
+	esp_err_t adv = esp_ble_tx_power_set(ESP_BLE_PWR_TYPE_ADV, BLE_TX_POWER_LEVEL);
+	esp_err_t dft = esp_ble_tx_power_set(ESP_BLE_PWR_TYPE_DEFAULT, BLE_TX_POWER_LEVEL);
+	ESP_LOGI(GATTS_TABLE_TAG, "BLE TX power: adv %d dBm (%s), default %d dBm (%s)",
+			 ble_tx_power_dbm(esp_ble_tx_power_get(ESP_BLE_PWR_TYPE_ADV)), esp_err_to_name(adv),
+			 ble_tx_power_dbm(esp_ble_tx_power_get(ESP_BLE_PWR_TYPE_DEFAULT)), esp_err_to_name(dft));
+}
+
+void ble_tx_power_report(char *out, size_t len)
+{
+	int conn = is_connected
+		? ble_tx_power_dbm(esp_ble_tx_power_get_enhanced(ESP_BLE_ENHANCED_PWR_TYPE_CONN, s_conn_handle))
+		: -128;
+	snprintf(out, len, "XTP:%d,%d,%d",
+			 ble_tx_power_dbm(esp_ble_tx_power_get(ESP_BLE_PWR_TYPE_ADV)),
+			 ble_tx_power_dbm(esp_ble_tx_power_get(ESP_BLE_PWR_TYPE_DEFAULT)),
+			 conn);
+}
+
 // Advertising that fails to restart leaves the adapter invisible until it is
 // power-cycled: nothing else ever starts it again. Retry once a second until
 // it takes or a central connects.
@@ -641,6 +674,11 @@ static void gatts_profile_event_handler(esp_gatts_cb_event_t event,
     	    spp_gatts_if = gatts_if;
     	    memcpy(s_remote_bda, param->connect.remote_bda, sizeof(esp_bd_addr_t));
     	    is_connected = true;
+    	    s_conn_handle = param->connect.conn_handle;
+    	    if (esp_ble_tx_power_set_enhanced(ESP_BLE_ENHANCED_PWR_TYPE_CONN, s_conn_handle,
+    	                                      BLE_TX_POWER_LEVEL) != ESP_OK) {
+    	        ESP_LOGW(GATTS_TABLE_TAG, "link TX power not set");
+    	    }
             autolock_note_connected();
     	    xEventGroupSetBits(s_ble_event_group, BLE_CONNECTED_BIT);
     	    ble_queue_link_change();
@@ -995,6 +1033,7 @@ void ble_init(QueueHandle_t *xTXp_Queue, QueueHandle_t *xRXp_Queue, uint8_t conn
 		ESP_LOGE(GATTS_TABLE_TAG, "%s enable controller failed: %s", __func__, esp_err_to_name(ret));
 		return;
 	}
+	ble_set_tx_power();
 
 	ESP_LOGI(GATTS_TABLE_TAG, "%s init bluetooth", __func__);
 	ret = esp_bluedroid_init();
