@@ -1,0 +1,197 @@
+name: Release firmware
+
+# One release stream per board. Each board has its own branch, tag prefix
+# and release; a release never carries the other board's firmware.
+#
+#   board                 branch             tag                        GitHub "latest"
+#   WiCAN-OBD-C3 (V300)   firmware/Numen     numen-YYYY.MM.DD[.N]       yes
+#   WiCAN-EB-FD           firmware/Numen-fd  numen-fd-YYYY.MM.DD[.N]    never
+#
+# GitHub keeps one "latest" release per repo, and the Numen app links to
+# /releases/latest, so only V300 releases are marked latest (as before).
+#
+# Start a release either way:
+#   - Actions > Release firmware > Run workflow, on one of the two branches.
+#     The tag is today's date with the board's prefix (.1, .2, ... if taken).
+#   - Push a tag with the board's prefix to a commit on that board's branch.
+# Both build the board's firmware at that commit and open a draft release
+# with <name>.bin (web/BLE update), <name>-full.bin (flash at 0x0 over USB)
+# and SHA256SUMS.txt. Review the notes, then publish the draft.
+#
+# This file must be the same on both firmware branches.
+
+on:
+  workflow_dispatch:
+    inputs:
+      prerelease:
+        description: Mark the release as a pre-release
+        type: boolean
+        default: false
+      draft:
+        description: Leave the release as a draft to review before publishing
+        type: boolean
+        default: true
+  push:
+    tags:
+      - "numen-[0-9]*"
+      - "numen-fd-[0-9]*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout (with esp-idf submodule)
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          fetch-depth: 0
+
+      - name: Pick board and tag
+        id: board
+        env:
+          EVENT: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          git fetch --force --tags origin
+          if [ "$EVENT" = push ]; then
+            tag=$REF_NAME
+            case "$tag" in
+              numen-fd-*) branch=firmware/Numen-fd ;;
+              numen-*)    branch=firmware/Numen ;;
+              *) echo "::error::$tag has no board prefix"; exit 1 ;;
+            esac
+            git fetch origin "$branch"
+            if ! git merge-base --is-ancestor HEAD FETCH_HEAD; then
+              echo "::error::$tag is not on $branch. Tag a commit from that board's branch."
+              exit 1
+            fi
+          else
+            branch=$REF_NAME
+          fi
+
+          case "$branch" in
+            firmware/Numen)
+              prefix=numen-;    variant=v300;  target=esp32c3; latest=true
+              board="WiCAN-OBD-C3 (V300)"; title="Numen firmware" ;;
+            firmware/Numen-fd)
+              prefix=numen-fd-; variant=eb-fd; target=esp32s3; latest=false
+              board="WiCAN-EB-FD"; title="Numen-fd firmware" ;;
+            *)
+              echo "::error::Run this on firmware/Numen (V300) or firmware/Numen-fd (EB-FD), not $branch."
+              exit 1 ;;
+          esac
+
+          if [ "$EVENT" != push ]; then
+            # Today's date, then .1, .2, ... if that tag is taken.
+            base="${prefix}$(date -u +%Y.%m.%d)"
+            tag=$base; n=0
+            while git rev-parse -q --verify "refs/tags/$tag" >/dev/null; do
+              n=$((n + 1)); tag="$base.$n"
+            done
+            # Tag before building: the firmware's version is git describe.
+            git tag "$tag"
+          fi
+
+          # Previous release of this board, for the change list.
+          prev=$(git tag --list "${prefix}[0-9]*" --sort=-creatordate --merged HEAD \
+                 | grep -vxF "$tag" | head -n1 || true)
+
+          {
+            echo "tag=$tag"; echo "prev=$prev"; echo "branch=$branch"
+            echo "variant=$variant"; echo "target=$target"; echo "latest=$latest"
+            echo "board=$board"; echo "title=$title ${tag#"$prefix"} for $board"
+          } >> "$GITHUB_OUTPUT"
+          echo "Releasing $tag for $board from $branch (previous: ${prev:-none})"
+
+      - name: Cache ESP-IDF tools
+        uses: actions/cache@v4
+        with:
+          path: ~/.espressif
+          key: espressif-${{ runner.os }}-${{ steps.board.outputs.target }}-${{ hashFiles('esp-idf/tools/tools.json') }}
+          restore-keys: |
+            espressif-${{ runner.os }}-${{ steps.board.outputs.target }}-
+
+      - name: Install ESP-IDF (${{ steps.board.outputs.target }} toolchain)
+        run: ./esp-idf/install.sh ${{ steps.board.outputs.target }}
+
+      - name: Build ${{ steps.board.outputs.variant }}
+        id: build
+        env:
+          VARIANT: ${{ steps.board.outputs.variant }}
+          TARGET: ${{ steps.board.outputs.target }}
+          TAG: ${{ steps.board.outputs.tag }}
+        run: |
+          set -euo pipefail
+          . ./esp-idf/export.sh
+          ./build.sh "$VARIANT"
+
+          out="build.$VARIANT"
+          # e.g. wican-fw_eb-fd_numen-fd-202611281 (wican-fw_<pref>_<git describe, dots dropped>)
+          name=$(python3 -c "import json; print(json.load(open('$out/project_description.json'))['project_name'])")
+          if [[ "$name" != *"${TAG//./}" ]]; then
+            echo "::error::Built version $name does not match $TAG"
+            exit 1
+          fi
+
+          mkdir dist
+          cp "$out/$name.bin" "dist/$name.bin"
+          (cd "$out" && python -m esptool --chip "$TARGET" merge_bin \
+              -o "../dist/$name-full.bin" @flash_args)
+          (cd dist && sha256sum -- *.bin > SHA256SUMS.txt)
+          ls -l dist
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+
+      - name: Write release notes
+        env:
+          TAG: ${{ steps.board.outputs.tag }}
+          PREV: ${{ steps.board.outputs.prev }}
+          BRANCH: ${{ steps.board.outputs.branch }}
+          BOARD: ${{ steps.board.outputs.board }}
+          NAME: ${{ steps.build.outputs.name }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          sha=$(git rev-parse --short=8 HEAD)
+          {
+            echo "Numen firmware for the **$BOARD** board only. Built from \`$sha\` on [\`$BRANCH\`](https://github.com/$REPO/tree/$BRANCH)."
+            echo
+            echo "The WiCAN's web page shows its board under **About › Hardware ver**. Releases for the other board are tagged \`numen-…\` (V300) and \`numen-fd-…\` (EB-FD)."
+            echo
+            if [ -n "$PREV" ]; then
+              echo "### Changes since $PREV"
+              git log --no-merges --format='- %s (%h)' "$PREV..HEAD"
+            else
+              echo "### Changes"
+              echo "- First release from this workflow."
+            fi
+            echo
+            echo "### Install"
+            echo "Join the WiCAN's Wi-Fi (\`WiCAN_…\`, password \`@meatpi#\`), open http://192.168.80.1 and upload \`$NAME.bin\` as a firmware update. Rejoin its Wi-Fi after it reboots and check that **About › Git ver** reads \`$TAG\`."
+            echo
+            echo "Then **forget the WiCAN's Wi-Fi network** on your phone before scanning in Numen. The WiCAN turns Bluetooth off while anything is joined to its Wi-Fi."
+            echo
+            echo "**A WiCAN that won't boot:** flash \`$NAME-full.bin\` at \`0x0\` over USB with the [ESP web flasher](https://espressif.github.io/esptool-js/) in Chrome or Edge. This erases the WiCAN's settings."
+          } > notes.md
+          cat notes.md
+
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.board.outputs.tag }}
+          TITLE: ${{ steps.board.outputs.title }}
+          LATEST: ${{ steps.board.outputs.latest }}
+          DRAFT: ${{ github.event_name == 'push' || inputs.draft }}
+          PRERELEASE: ${{ inputs.prerelease || false }}
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" != push ]; then
+            git push origin "refs/tags/$TAG"
+          fi
+          args=(--verify-tag --title "$TITLE" --notes-file notes.md --latest="$LATEST")
+          [ "$DRAFT" = true ] && args+=(--draft)
+          [ "$PRERELEASE" = true ] && args+=(--prerelease)
+          gh release create "$TAG" "${args[@]}" dist/*
