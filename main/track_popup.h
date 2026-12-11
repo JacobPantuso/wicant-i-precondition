@@ -39,4 +39,13 @@ bool track_popup_show_info(const char *utf8_text);
 bool track_popup_show_warning(const char *utf8_text);
 bool track_popup_show_error(const char *utf8_text);
 
+// The app's CarPlay scene shows these notices itself (ATXCP). While
+// suppressed, the three severity calls above queue nothing and beep nothing;
+// track_popup_show is unaffected. A set lasts TRACK_POPUP_SUPPRESS_HOLD_S
+// unless set again, so a phone that vanishes cannot silence the cluster for
+// good. Safe from any task.
+#define TRACK_POPUP_SUPPRESS_HOLD_S 60U
+void track_popup_set_suppressed(bool suppressed);
+bool track_popup_suppressed(void);
+
 #endif

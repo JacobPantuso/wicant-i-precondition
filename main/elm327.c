@@ -44,6 +44,7 @@
 #include "autolock.h"
 #include "approach.h"
 #include "standby.h"
+#include "track_popup.h"
 #include "update_mode.h"
 #include "ble_ota.h"
 #include "ble.h"
@@ -1381,6 +1382,34 @@ static char* elm327_approach(const char* command_str)
 }
 
 /*
+ * ATXCP - CarPlay hint. Also a vendor extension; see ATXPC above for why the
+ * "x" prefix is safe. BLE only.
+ *
+ *   ATXCP        query -> XCP:<0|1>
+ *   ATXCP1       the app's CarPlay scene is connected: it shows the
+ *                preconditioning notices, so the cluster popups and their
+ *                beeps are skipped. Lasts 60 s; the app repeats it.
+ *   ATXCP0       CarPlay scene gone
+ *
+ * A dropped BLE link clears it too (see can_rx_task).
+ */
+static char* elm327_carplay(const char* command_str)
+{
+	static char response[8];
+	const char *args = &command_str[3];
+
+	if (!cmd_from_ble) return NULL;
+	if ((args[0] == '0' || args[0] == '1') && (args[1] == '\0' || args[1] == '\r')) {
+		track_popup_set_suppressed(args[0] == '1');
+		return (char*)ok_str;
+	}
+	if (args[0] != '\0' && args[0] != '\r') return NULL;
+	snprintf(response, sizeof(response), "XCP:%u",
+			 (unsigned)track_popup_suppressed());
+	return response;
+}
+
+/*
  * ATXUL - door unlock (see bodycmd.c and unlockauth.h). Also a vendor
  * extension; see ATXPC above for why the "x" prefix is safe. BLE only.
  *
@@ -1622,6 +1651,7 @@ const xelm327_cmd_t elm327_commands[] = {
 											{"xau", elm327_approach},
 											{"xpk", elm327_standby},//parked BLE standby (see standby.h)
                                         {"xal", elm327_autolock},//disconnect auto-lock (see above)
+											{"xcp", elm327_carplay},//CarPlay hint (see above)
 											{"xul", elm327_door_unlock},//door unlock, BLE only, needs the app's key (see above)
 											{"xuk", elm327_unlock_key},//unlock key (see above)
 											{"xps", elm327_precon_setup},//car-shortcut setup (see above)

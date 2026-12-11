@@ -4,6 +4,7 @@
 #include <string.h>
 #include "beep.h"
 #include "esp_log.h"
+#include "esp_timer.h"
 #include "isotp_tx.h"
 #include "track_popup.h"
 #include "utf8_utf16_converter.h"
@@ -580,8 +581,29 @@ bool track_popup_show(const char *utf8_text) {
     return queue_popup(utf8_text, 1U);
 }
 
+// Uptime second the suppression runs out at; 0 = not suppressed. One aligned
+// word, so any task may write it and the precondition task may read it.
+static volatile uint32_t suppress_deadline_s = 0;
+
+static uint32_t uptime_s(void) {
+    return (uint32_t)(esp_timer_get_time() / 1000000LL);
+}
+
+void track_popup_set_suppressed(bool suppressed) {
+    suppress_deadline_s = suppressed
+        ? uptime_s() + TRACK_POPUP_SUPPRESS_HOLD_S : 0U;
+}
+
+bool track_popup_suppressed(void) {
+    uint32_t deadline = suppress_deadline_s;
+    return deadline != 0U && uptime_s() < deadline;
+}
+
 static bool track_popup_show_prefixed(const char *prefix,
                                       const char *utf8_text, uint8_t beep_count) {
+    if (track_popup_suppressed()) {
+        return false;
+    }
     if (popup.queue == NULL || utf8_text == NULL || utf8_text[0] == '\0') {
         return false;
     }

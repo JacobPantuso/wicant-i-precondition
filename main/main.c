@@ -58,6 +58,7 @@
 #include "hw_config.h"
 #include "dev_status.h"
 #include "precondition.h"
+#include "track_popup.h"
 #include "beep.h"
 #include "sniff.h"
 #include "clusternav.h"
@@ -524,6 +525,9 @@ static void can_rx_task(void *pvParameters)
 			sniff_tick_last = sniff_now;
 			// The app shows the countdown on CarPlay while it's connected.
 			precondition_set_display_suppressed(ble_connected());
+			// The CarPlay hint (ATXCP) dies with the link it arrived on.
+			if (!ble_connected() && track_popup_suppressed())
+				track_popup_set_suppressed(false);
 			precondition_push_status(ble_connected());
 			sniff_tick(sniff_now, ble_connected());
 			clusternav_tick(sniff_now, ble_connected());
