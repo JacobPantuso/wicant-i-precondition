@@ -79,6 +79,14 @@ static int foreign_index(uint16_t id)
     return -1;
 }
 
+// see clusternav_set_bridging; CAN task only after startup
+static bool bridging = false;
+
+void clusternav_set_bridging(bool on)
+{
+    bridging = on;
+}
+
 static bool foreign_quiet(uint16_t id, int64_t now_us)
 {
     const int k = foreign_index(id);
@@ -459,10 +467,31 @@ static void note_foreign_text(const twai_message_t *msg, int64_t now_us)
     text_resends++;
 }
 
+// The app has a message for some field on this text id. Consecutive frames
+// carry no SID, so the head unit's messages are dropped by id, not by field.
+static bool text_id_wanted(uint16_t id)
+{
+    for (int i = 0; i < CLUSTERNAV_TEXT_SLOTS; i++) {
+        if (text_slots[i].id == id && wanted[i].len > 0U) {
+            return true;
+        }
+    }
+    return false;
+}
+
 fwd_result_t clusternav_fwd(twai_message_t *to_send, int64_t now_us)
 {
     if (to_send->extd || to_send->data_length_code < 8U) {
         return FWD_PASSTHROUGH;
+    }
+    // Bridging: keep the head unit's text off the cluster while ours is up.
+    // With a CarPlay route running, a patched head unit sends a blank F1 on
+    // every guidance update, about once a second, which blanked our lanes
+    // until the resend (Jacob's drive, 2026-12-12). A dropped frame was never
+    // seen by the cluster, so it is not noted and nothing is resent.
+    if (bridging && foreign_index((uint16_t)to_send->identifier) >= 0
+            && is_live(now_us) && text_id_wanted((uint16_t)to_send->identifier)) {
+        return FWD_BLOCK;
     }
     note_foreign_text(to_send, now_us);
     if (!is_live(now_us)) {

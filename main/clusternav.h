@@ -92,6 +92,14 @@ typedef bool (*clusternav_send_t)(const twai_message_t *msg);
 
 void clusternav_init(clusternav_send_t send);
 
+// Whether a frame clusternav_fwd blocks really stays off the cluster side:
+// true on a board bridging two buses (MITM), false in parallel mode and on
+// single-bus boards, where the head unit's frame is on the wire already.
+// While true, live guidance drops the head unit's own frames on any text id
+// the app has a message for, so they can't blank it. Set once, before the
+// CAN task forwards anything. Off by default.
+void clusternav_set_bridging(bool bridging);
+
 // Parses the argument of ATXNV (already lowercased and space-stripped by
 // elm327_process_cmd; the text after "xnv"):
 //   ""              query

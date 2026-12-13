@@ -481,6 +481,7 @@ static void can_rx_task(void *pvParameters)
 #else
 	const bool fwd_bridge_en = false;
 #endif
+	clusternav_set_bridging(fwd_bridge_en);
 //	float bvoltage = 0;
 //	time_old = esp_timer_get_time();
 	while(1)

@@ -502,6 +502,83 @@ static void test_text_status(void)
     CHECK(after.text_frames == before.text_frames + 4);
 }
 
+// ---- tests: the head unit's own text while ours is up ----
+
+// 81-byte F1 with two lanes on `id`, as ATXNT hex
+static void lanes_hex(char *hex, const char *id)
+{
+    strcpy(hex, id);
+    strcat(hex, "f10200030700");
+    for (int i = 6; i < 81; i++) {
+        strcat(hex, "00");
+    }
+}
+
+static const uint8_t HU_BLANK_F1_FF[8] = {0x10, 0x51, 0xF1, 0x00, 0x00, 0x00, 0x00, 0x00};
+static const uint8_t HU_CF[8] = {0x21, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
+
+static void test_bridging_drops_head_unit_text(void)
+{
+    char hex[4 + 2 * 81 + 1];
+    lanes_hex(hex, "0680");
+    clusternav_set_bridging(true);
+    live_state();
+    text(hex);
+    run_ms(100);
+
+    clusternav_status_t before, after;
+    clusternav_get_status(&before);
+    nsent = 0;
+    // the head unit's blank, first frame and a consecutive frame: both dropped
+    twai_message_t m = frame(0x680, HU_BLANK_F1_FF);
+    CHECK(clusternav_fwd(&m, t_us) == FWD_BLOCK);
+    m = frame(0x680, HU_CF);
+    CHECK(clusternav_fwd(&m, t_us) == FWD_BLOCK);
+    // the cluster never saw it, so ours is not sent again
+    run_ms(200);
+    clusternav_get_status(&after);
+    CHECK(nsent == 0);
+    CHECK(after.text_resends == before.text_resends);
+
+    // an id the app has nothing for still passes
+    m = frame(0x681, HU_BLANK_F1_FF);
+    CHECK(clusternav_fwd(&m, t_us) == FWD_PASSTHROUGH);
+    // the maneuver frames are still rewritten
+    m = frame(0x4CC, IDLE_4CC);
+    CHECK(clusternav_fwd(&m, t_us) == FWD_MODIFIED);
+
+    // once guidance lapses the head unit has the cluster back
+    t_us += CLUSTERNAV_STALE_US;
+    m = frame(0x680, HU_BLANK_F1_FF);
+    CHECK(clusternav_fwd(&m, t_us) == FWD_PASSTHROUGH);
+    run_ms(100);
+    command("0", t_us);
+    clusternav_set_bridging(false);
+}
+
+static void test_parallel_resends_over_head_unit_text(void)
+{
+    char hex[4 + 2 * 81 + 1];
+    lanes_hex(hex, "0680");
+    live_state();
+    text(hex);
+    run_ms(100);
+
+    clusternav_status_t before, after;
+    clusternav_get_status(&before);
+    nsent = 0;
+    // not bridging: the blank is on the wire already, so ours goes out again
+    twai_message_t m = frame(0x680, HU_BLANK_F1_FF);
+    CHECK(clusternav_fwd(&m, t_us) == FWD_PASSTHROUGH);
+    run_ms(200);
+    clusternav_get_status(&after);
+    CHECK(nsent == 12);
+    CHECK(after.text_resends == before.text_resends + 1);
+    t_us += CLUSTERNAV_STALE_US;
+    run_ms(100);
+    command("0", t_us);
+}
+
 int main(void)
 {
     clusternav_init(record_send);
@@ -526,6 +603,8 @@ int main(void)
     test_text_forgotten_on_link_down();
     test_f1_graphic_and_its_blank();
     test_text_status();
+    test_bridging_drops_head_unit_text();
+    test_parallel_resends_over_head_unit_text();
 
     return test_report("test_clusternav");
 }
