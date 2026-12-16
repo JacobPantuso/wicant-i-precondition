@@ -763,7 +763,6 @@ static int8_t elm327_request(char *cmd, char *rsp, QueueHandle_t *queue)
 	uint8_t cmd_data_length;
 
 	ESP_LOGI(TAG, "PID req, cmd_buffer: %s", cmd);
-	ESP_LOG_BUFFER_HEX(TAG, cmd, strlen(cmd));
 
 	if((elm327_config.protocol != '6') && (elm327_config.protocol != '8') && (elm327_config.protocol != '7') && (elm327_config.protocol != '9'))
 	{

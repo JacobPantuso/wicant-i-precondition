@@ -193,9 +193,6 @@ static void can_tx_task(void *pvParameters)
 
 		dev_status_wait_for_bits(DEV_AWAKE_BIT, portMAX_DELAY);
 
-		ESP_LOGI(TAG, "----------");
-		ESP_LOG_BUFFER_HEXDUMP(TAG, ucTCP_RX_Buffer.ucElement, ucTCP_RX_Buffer.usLen, ESP_LOG_INFO);
-		ESP_LOGI(TAG, "----------");
 		uint8_t* msg_ptr = ucTCP_RX_Buffer.ucElement;
 		int temp_len = ucTCP_RX_Buffer.usLen;
 
@@ -219,8 +216,6 @@ static void can_tx_task(void *pvParameters)
 		}
 		else if(protocol == REALDASH)
 		{
-			ESP_LOG_BUFFER_HEX(TAG, ucTCP_RX_Buffer.ucElement, ucTCP_RX_Buffer.usLen);
-
 			if(real_dash_parse_66(&tx_msg, ucTCP_RX_Buffer.ucElement) == 0)
 			{
 				real_dash_parse_44(&tx_msg, ucTCP_RX_Buffer.ucElement, ucTCP_RX_Buffer.usLen);
