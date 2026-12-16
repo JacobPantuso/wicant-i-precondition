@@ -17,6 +17,7 @@ The image must be built for the same board variant as the running firmware.
 import argparse
 import asyncio
 import sys
+import time
 
 from bleak import BleakClient, BleakScanner
 
@@ -31,6 +32,7 @@ class Link:
         self.buffer = ""
         self.replies = asyncio.Queue()
         self.failure = None
+        self.received = asyncio.Queue()
 
     def on_notify(self, _sender, data):
         self.buffer += data.decode("ascii", errors="replace")
@@ -41,8 +43,17 @@ class Link:
                 continue
             if line.startswith("$XOB:ERR"):
                 self.failure = line[1:]
+            elif line.startswith("$XOB:") and line[5:].isdigit():
+                self.received.put_nowait(int(line[5:]))
             elif not line.startswith("$"):
                 self.replies.put_nowait(line)
+
+    async def wait_received(self, count, timeout=20.0):
+        """The WiCAN's $XOB:<n> for the end of a window; False if it isn't `count`."""
+        try:
+            return await asyncio.wait_for(self.received.get(), timeout) == count
+        except asyncio.TimeoutError:
+            return False
 
     async def command(self, text, timeout=5.0):
         data = (text + "\r").encode("ascii")
@@ -55,7 +66,7 @@ class Link:
             if remaining <= 0:
                 raise TimeoutError(f"no reply to {text}")
             reply = await asyncio.wait_for(self.replies.get(), remaining)
-            if reply.upper().startswith("XOB"):
+            if reply.upper().startswith("XOB") or reply == "?":
                 return reply
 
 
@@ -72,7 +83,42 @@ async def find_wican(address):
     sys.exit("No WiCAN found. Check BLE is enabled on it, or pass --address.")
 
 
-async def install(path, address, chunk):
+async def send_plain(client, link, image, size):
+    """Every write confirmed by the WiCAN: slow, and works on any firmware with ATXOB."""
+    sent = 0
+    last_shown = -1
+    while sent < len(image):
+        if link.failure:
+            sys.exit(f"The WiCAN stopped the transfer: {link.failure}. It keeps its current firmware.")
+        piece = image[sent:sent + size]
+        await client.write_gatt_char(COMMAND_CHAR, piece, response=True)
+        sent += len(piece)
+        percent = sent * 100 // len(image)
+        if percent != last_shown:
+            print(f"\r{percent}%", end="", flush=True)
+            last_shown = percent
+    print()
+
+
+async def send_fast(client, link, image, size, window):
+    """Writes without response, a window at a time, each window's count checked."""
+    sent = 0
+    while sent < len(image):
+        if link.failure:
+            sys.exit(f"The WiCAN stopped the transfer: {link.failure}. It keeps its current firmware.")
+        stop = min(len(image), (sent // window + 1) * window)
+        while sent < stop:
+            piece = image[sent:min(sent + size, stop)]
+            await client.write_gatt_char(COMMAND_CHAR, piece, response=False)
+            sent += len(piece)
+        if not await link.wait_received(sent):
+            sys.exit(f"The WiCAN's count didn't match after {sent} bytes. It keeps its current firmware; "
+                     "run again with --plain.")
+        print(f"\r{sent * 100 // len(image)}%", end="", flush=True)
+    print()
+
+
+async def install(path, address, chunk, plain):
     image = open(path, "rb").read()
     address = await find_wican(address)
     async with BleakClient(address) as client:
@@ -83,26 +129,29 @@ async def install(path, address, chunk):
         if not probe.upper().startswith("XOB:1"):
             sys.exit(f"This firmware can't install over BLE ({probe}). Update it over Wi-Fi once.")
 
-        ready = await link.command(f"ATXOB{len(image)}")
-        if "READY" not in ready.upper():
+        # Fast first: firmware without ATXOBF answers '?'.
+        window = 0
+        ready = "?" if plain else await link.command(f"ATXOBF{len(image)}")
+        if ready.upper().startswith("XOB:READY,") and ready[10:].isdigit():
+            window = int(ready[10:])
+        elif ready.upper().startswith("XOB:ERR"):
             sys.exit(f"The WiCAN couldn't start the update: {ready}")
+        else:
+            ready = await link.command(f"ATXOB{len(image)}")
+            if "READY" not in ready.upper():
+                sys.exit(f"The WiCAN couldn't start the update: {ready}")
 
         mtu_payload = max(20, client.mtu_size - 3)
         size = min(chunk, mtu_payload, 240)
-        print(f"Sending {len(image)} bytes in {size}-byte writes…")
-        sent = 0
-        last_shown = -1
-        while sent < len(image):
-            if link.failure:
-                sys.exit(f"The WiCAN stopped the transfer: {link.failure}. It keeps its current firmware.")
-            piece = image[sent:sent + size]
-            await client.write_gatt_char(COMMAND_CHAR, piece, response=True)
-            sent += len(piece)
-            percent = sent * 100 // len(image)
-            if percent != last_shown:
-                print(f"\r{percent}%", end="", flush=True)
-                last_shown = percent
-        print()
+        started = time.monotonic()
+        if window:
+            print(f"Sending {len(image)} bytes in {size}-byte writes without response, {window} at a time…")
+            await send_fast(client, link, image, size, window)
+        else:
+            print(f"Sending {len(image)} bytes in {size}-byte writes…")
+            await send_plain(client, link, image, size)
+        elapsed = time.monotonic() - started
+        print(f"{elapsed:.0f} s, {len(image) / 1024 / elapsed:.1f} KB/s")
 
         print("Checking the image…")
         done = await link.command("ATXOBEND", timeout=15.0)
@@ -121,8 +170,9 @@ def main():
     parser.add_argument("firmware", help="the .bin to install (not -full.bin)")
     parser.add_argument("--address", help="the WiCAN's BLE address (macOS: its identifier); scans when left out")
     parser.add_argument("--chunk", type=int, default=240, help="bytes per write, at most 240 (default 240)")
+    parser.add_argument("--plain", action="store_true", help="confirm every write (ATXOB), as older firmware needs")
     args = parser.parse_args()
-    asyncio.run(install(args.firmware, args.address, args.chunk))
+    asyncio.run(install(args.firmware, args.address, args.chunk, args.plain))
 
 
 if __name__ == "__main__":

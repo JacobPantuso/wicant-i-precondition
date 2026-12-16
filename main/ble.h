@@ -37,4 +37,7 @@ void ble_tx_power_report(char *out, size_t len);
 // Parked standby with the phone idle at Home: ask for a slow link (400-500 ms
 // interval, latency 2) or back to a responsive one. Within Apple's limits.
 void ble_set_slow_link(bool slow);
+// Ask the phone for a 15 ms interval, the shortest iOS grants, for a firmware
+// transfer (ble_ota.c); false goes back to the responsive link. Any task.
+void ble_set_transfer_link(bool on);
 #endif
