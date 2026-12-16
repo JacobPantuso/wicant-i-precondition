@@ -10,9 +10,21 @@
  *   ATXOB<size>    -> XOB:READY      or XOB:ERR,<reason>
  *   <size> bytes   written to the command characteristic, with response,
  *                  so the link paces itself
+ *   ATXOBF<size>   -> XOB:READY,<window>   the fast transfer, below
  *   ATXOBEND       -> XOB:DONE       image checked and set to boot; reboots
  *                                    500 ms later
  *                  -> XOB:ERR,IMAGE  the image failed its check
+ *
+ * Fast transfer: a write with response costs two connection intervals, so
+ * the image crawls at a few KB/s. After ATXOBF the client may write without
+ * response instead, <window> bytes at a time, and the link is asked for a
+ * 15 ms interval until the transfer ends. Each time the count received
+ * reaches a multiple of <window>, and at the last byte, the WiCAN sends
+ * $XOB:<bytes received>. The client sends up to the next multiple, waits for
+ * that line and checks the count: writes without response are not confirmed
+ * one by one, and the wait keeps what is queued here while flash is busy to
+ * one window. A count that doesn't match means a lost write; the client
+ * drops the link and starts again with ATXOB.
  *
  * A write that fails mid-transfer sends $XOB:ERR,<reason> at once. A dropped
  * link abandons the transfer. The image goes through esp_ota_* as the web
@@ -30,6 +42,18 @@
 #include "esp_system.h"
 #include "esp_timer.h"
 #include "types.h"
+#include "ble.h"
+
+// Bytes between $XOB:<received> lines in a fast transfer. Writes queue on the
+// heap while the BTC task is in a flash erase, so the ESP32-C3 boards, with
+// little heap to spare, get a small one.
+#if CONFIG_IDF_TARGET_ESP32S3
+#define BLE_OTA_FAST_WINDOW 16384U
+#else
+#define BLE_OTA_FAST_WINDOW 4096U
+#endif
+#define STRINGIFY_(x) #x
+#define STRINGIFY(x) STRINGIFY_(x)
 
 static const char *TAG = "ble_ota";
 
@@ -38,6 +62,10 @@ static esp_ota_handle_t s_handle;
 static const esp_partition_t *s_partition;
 static uint32_t s_expected;
 static uint32_t s_received;
+// Fast transfer (ATXOBF): the received count at which the next $XOB:<n> goes
+// out. 0 in a plain transfer.
+static uint32_t s_next_report;
+static volatile bool s_fast_link;
 // Image bytes expected. Set by ble_ota_command (can_tx_task) once the handle
 // is open, cleared by the BTC task on the last byte, a failed write or a drop.
 static volatile bool s_active;
@@ -84,7 +112,15 @@ static void schedule_reboot(void)
 	esp_timer_start_once(s_reboot_timer, 500 * 1000);
 }
 
-static const char *ble_ota_begin(const char *size_str)
+// The 15 ms interval lasts as long as the transfer does.
+static void ble_ota_fast_link(bool on)
+{
+	if (s_fast_link == on) return;
+	s_fast_link = on;
+	ble_set_transfer_link(on);
+}
+
+static const char *ble_ota_begin(const char *size_str, bool fast)
 {
 	char *end = NULL;
 	unsigned long size = strtoul(size_str, &end, 10);
@@ -111,8 +147,14 @@ static const char *ble_ota_begin(const char *size_str)
 	}
 	s_expected = size;
 	s_received = 0;
+	s_next_report = fast ? BLE_OTA_FAST_WINDOW : 0;
 	s_active = true;
-	ESP_LOGW(TAG, "receiving %lu bytes", size);
+	ESP_LOGW(TAG, "receiving %lu bytes%s", size, fast ? ", fast" : "");
+	if (fast)
+	{
+		ble_ota_fast_link(true);
+		return "XOB:READY," STRINGIFY(BLE_OTA_FAST_WINDOW);
+	}
 	return "XOB:READY";
 }
 
@@ -140,7 +182,8 @@ const char *ble_ota_command(const char *args)
 {
 	if (args[0] == 0) return "XOB:1";
 	if (strcmp(args, "end") == 0) return ble_ota_finish();
-	return ble_ota_begin(args);
+	if (args[0] == 'f') return ble_ota_begin(&args[1], true);
+	return ble_ota_begin(args, false);
 }
 
 void ble_ota_feed(const uint8_t *data, uint16_t len)
@@ -150,6 +193,7 @@ void ble_ota_feed(const uint8_t *data, uint16_t len)
 	{
 		esp_ota_abort(s_handle);
 		s_active = false;
+		ble_ota_fast_link(false);
 		ble_ota_notify("XOB:ERR,LENGTH");
 		return;
 	}
@@ -159,12 +203,21 @@ void ble_ota_feed(const uint8_t *data, uint16_t len)
 		ESP_LOGE(TAG, "esp_ota_write failed (%s)", esp_err_to_name(err));
 		esp_ota_abort(s_handle);
 		s_active = false;
+		ble_ota_fast_link(false);
 		ble_ota_notify("XOB:ERR,WRITE");
 		return;
 	}
 	s_received += len;
+	if (s_next_report != 0 && (s_received >= s_next_report || s_received == s_expected))
+	{
+		char line[24];
+		snprintf(line, sizeof(line), "XOB:%lu", (unsigned long)s_received);
+		ble_ota_notify(line);
+		while (s_next_report <= s_received) s_next_report += BLE_OTA_FAST_WINDOW;
+	}
 	if (s_received == s_expected)
 	{
+		ble_ota_fast_link(false);
 		// Back to commands: the app sends ATXOBEND next.
 		s_complete = true;
 		s_active = false;
@@ -173,6 +226,8 @@ void ble_ota_feed(const uint8_t *data, uint16_t len)
 
 void ble_ota_cancel(void)
 {
+	// The link is gone, and the next one starts at its own interval.
+	s_fast_link = false;
 	if (!s_active) return;
 	ESP_LOGW(TAG, "link dropped after %lu of %lu bytes; abandoned",
 			 (unsigned long)s_received, (unsigned long)s_expected);

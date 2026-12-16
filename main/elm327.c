@@ -1493,6 +1493,7 @@ static char* elm327_version(const char* command_str)
  *
  *   ATXOB          -> XOB:1
  *   ATXOB<size>    -> XOB:READY, then <size> bytes of image
+ *   ATXOBF<size>   -> XOB:READY,<window>: the same, written without response
  *   ATXOBEND       -> XOB:DONE, then reboots 500 ms later
  */
 static char* elm327_ble_ota(const char* command_str)

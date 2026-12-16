@@ -219,6 +219,9 @@ static const uint16_t character_client_config_uuid = ESP_GATT_UUID_CHAR_CLIENT_C
 //static const uint8_t char_prop_read_notify_ind         = ESP_GATT_CHAR_PROP_BIT_READ | ESP_GATT_CHAR_PROP_BIT_NOTIFY|ESP_GATT_CHAR_PROP_BIT_INDICATE;
 //static const uint8_t char_prop_write               = ESP_GATT_CHAR_PROP_BIT_WRITE;
 static const uint8_t char_prop_read_write_notify   = ESP_GATT_CHAR_PROP_BIT_WRITE | ESP_GATT_CHAR_PROP_BIT_READ | ESP_GATT_CHAR_PROP_BIT_NOTIFY;
+// The command characteristic also takes writes without response: a fast
+// firmware transfer (ble_ota.c).
+static const uint8_t char_prop_command             = ESP_GATT_CHAR_PROP_BIT_WRITE | ESP_GATT_CHAR_PROP_BIT_WRITE_NR | ESP_GATT_CHAR_PROP_BIT_READ | ESP_GATT_CHAR_PROP_BIT_NOTIFY;
 //static const uint8_t char_prop_read_write   = ESP_GATT_CHAR_PROP_BIT_WRITE | ESP_GATT_CHAR_PROP_BIT_READ;
 static const uint8_t heart_measurement_ccc[2]      = {0x00, 0x00};
 static const uint8_t char_value[20]                 = {0x11, 0x22, 0x33, 0x44};
@@ -246,7 +249,7 @@ static const esp_gatts_attr_db_t gatt_db[HRS_IDX_NB] =
 	    /* Characteristic Declaration */
 	    [IDX_CHAR_A]     =
 	    {{ESP_GATT_AUTO_RSP}, {ESP_UUID_LEN_16, (uint8_t *)&character_declaration_uuid, ESP_GATT_PERM_READ,
-	      CHAR_DECLARATION_SIZE, CHAR_DECLARATION_SIZE, (uint8_t *)&char_prop_read_write_notify}},
+	      CHAR_DECLARATION_SIZE, CHAR_DECLARATION_SIZE, (uint8_t *)&char_prop_command}},
 
 	    // NOTE: This is the notify characteristic used to send data to the client
 	    // It currently uses GATTS_DEMO_CHAR_VAL_LEN_MAX which is set to 64 (0x40).
@@ -812,6 +815,25 @@ void ble_set_slow_link(bool slow)
 	esp_err_t err = esp_ble_gap_update_conn_params(&params);
 	ESP_LOGI(GATTS_TABLE_TAG, "%s link requested: %s", slow ? "slow" : "responsive",
 	         esp_err_to_name(err));
+}
+
+void ble_set_transfer_link(bool on)
+{
+	if (!is_connected) {
+		return;
+	}
+	if (!on) {
+		ble_set_slow_link(false);
+		return;
+	}
+	esp_ble_conn_update_params_t params = {0};
+	memcpy(params.bda, s_remote_bda, sizeof(esp_bd_addr_t));
+	params.min_int = 0x0C;    // 15 ms: Apple grants it when min and max are both 15
+	params.max_int = 0x0C;
+	params.latency = 0;
+	params.timeout = 400;     // 4 s
+	esp_err_t err = esp_ble_gap_update_conn_params(&params);
+	ESP_LOGI(GATTS_TABLE_TAG, "transfer link requested: %s", esp_err_to_name(err));
 }
 
 static void ble_task(void *pvParameters)
